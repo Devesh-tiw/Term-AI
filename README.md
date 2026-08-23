@@ -1,279 +1,392 @@
-#  AI-terminal-app
-
-> A sleek, asynchronous, terminal-native AI assistant — engineered as a proper installable CLI tool, not just a script. Built with **Textual**, orchestrated by **LangChain**, routed through **OpenRouter**, and now voice-enabled end to end.
-
----
-
-## 1.  Project Overview
-
-**ai-terminal-app** is a professionally packaged, terminal-based AI assistant that brings large language model conversations directly into your shell. Under the hood, it combines a fully asynchronous **Textual** TUI with a **LangChain**-orchestrated conversation layer, dispatching every prompt through the **OpenRouter API** to access a rotating catalog of free and premium models.
-
-This isn't a one-off script wrapped in a shell file — it's a `pip`-installable Python package, built around `pyproject.toml`, that registers itself as a real command-line executable. Once installed, the assistant launches from anywhere on your system with a single word: `ai-agent`.
-
-✨ **Key highlights:**
-- Fully async architecture — the TUI never blocks, even mid-generation
-- Installable, packaged CLI tool (no more `./launch.sh` or `launch.bat`)
-- Markdown-rendered responses directly in the terminal, with full conversation history preserved on screen
-- Dynamic model routing via OpenRouter's model slug system, filtered to text-chat-capable models only
-- Voice in, voice out — local Whisper transcription (F5) and spoken responses via edge-tts (F6)
-- Built-in agent tools (`/shell`, `/read`, `/write`, `/fetch`) for an optional Agent mode
-- Secure `.env`-based credential management, with a guided first-run setup screen if you skip it
-- Mouse + keyboard driven Textual interface
-
----
-
-## 2.  See it in Action
-
 <div align="center">
 
+# Term-AI
 
+### Multi-Model AI Agent for the Terminal
 
-https://github.com/user-attachments/assets/963743da-e99f-45b9-a973-7f7fde73c385
+**An installable, asynchronous terminal assistant with dynamic LLM routing, local agent tools, Markdown output, and end-to-end voice interaction.**
 
+[![PyPI](https://img.shields.io/pypi/v/multi-model-term-ai?logo=pypi&logoColor=white)](https://pypi.org/project/multi-model-term-ai/)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
+![Textual](https://img.shields.io/badge/UI-Textual-7B42BC)
+![LangChain](https://img.shields.io/badge/Orchestration-LangChain-1C3C3C)
+![OpenRouter](https://img.shields.io/badge/Models-OpenRouter-6467F2)
+![License](https://img.shields.io/badge/License-MIT-green)
 
+[Demo](#demo) · [Features](#features) · [Architecture](#architecture) · [Installation](#installation) · [Agent tools](#agent-mode) · [Voice](#voice-mode)
 
 </div>
 
-<p align="center"><em>A quick walkthrough of ai-terminal-app: launching via <code>ai-agent</code>, streaming a Markdown-rendered response, and clearing memory with <code>Ctrl + L</code>.</em></p>
-
-<div align="center">
-
-<img src="/asset/newupdated.png" alt="ai-terminal-app v2.1 screenshot" width="800"/>
-
-</div>
-
-<p align="center"><em>Updated look at v2.1 — voice controls, Agent mode, and the refreshed input panel.</em></p>
-
 ---
 
-## 3.  System Architecture
+## Overview
 
-ai-terminal-app follows a **modular, asynchronous, three-layer architecture**. Each layer owns a single responsibility, communicates through async boundaries, and can be extended or swapped independently.
-
-```
-┌───────────────────────────────────────────┐
-│            Presentation Layer               │
-│            Textual TUI                      │
-│  • Markdown rendering of AI responses        │
-│  • Async @work tasks — zero UI blocking      │
-│  • Mouse + keyboard driven navigation        │
-│  • Voice I/O: STT input (F5), TTS output (F6)│
-└───────────────────┬───────────────────────────┘
-                    │ async event dispatch
-┌───────────────────▼───────────────────────────┐
-│            Orchestration Layer                 │
-│            LangChain                            │
-│  • In-memory conversation state management       │
-│  • Prompt templating & chat history assembly       │
-│  • Agent tool dispatch (/shell, /read, /write, /fetch) │
-└───────────────────┬───────────────────────────┘
-                    │ HTTPS requests
-┌───────────────────▼───────────────────────────┐
-│            Routing Layer                        │
-│            OpenRouter API                        │
-│  • Dynamic model slug resolution                   │
-│  • Text-chat-only filtering (excludes TTS/image/   │
-│    music generation models from the picker)          │
-│  • Routes to free/premium LLM backends              │
-└───────────────────────────────────────────────┘
-```
-
-### 🖥️ Presentation Layer — Textual
-The UI is built entirely on Textual's reactive, async-first framework. AI responses are rendered as live Markdown (headings, code blocks, lists) rather than raw text, and the full conversation transcript is re-rendered on every turn so nothing gets overwritten. Every network-bound operation — most importantly, the call out to OpenRouter — runs inside a Textual `@work` worker task, keeping the interface fully interactive (scrolling, typing, mouse clicks) while a response streams in.
-
-### 🧩 Orchestration Layer — LangChain
-LangChain manages the conversational brain of the app: assembling prompt templates, maintaining in-memory chat history for the current session, and structuring the request payload sent downstream. In Agent mode, it also dispatches slash-command tool calls. This abstraction means swapping prompt strategies or memory backends later (see Roadmap) won't require touching the UI layer at all.
-
-### 🌐 Routing Layer — OpenRouter
-Rather than hardcoding a single model, requests are routed through OpenRouter using dynamic model slugs (e.g. switching between different free-tier models at runtime). The model list is filtered through `_is_text_chat_model()`, which checks `architecture.output_modalities` for `"text"` and applies a regex safety net to exclude non-chat families (`lyria`, `veo`, `imagen`, `music`, `-tts`, `whisper`, `dall-e`, `stable-diffusion`) — so the dropdown only ever shows models that can actually hold a conversation.
-
----
-
-## 4. 📦 Dependencies
-
-| Package               | Purpose                                                         |
-|------------------------|--------------------------------------------------------------------|
-| `textual`              | Powers the asynchronous, mouse-and-keyboard-driven terminal UI      |
-| `langchain`             | Orchestrates prompts, chains, and conversational memory              |
-| `langchain-core`        | Core abstractions and primitives used throughout LangChain             |
-| `langchain-openrouter`  | Integration layer connecting LangChain to the OpenRouter API           |
-| `python-dotenv`         | Loads API credentials securely from a local `.env` file                 |
-
-### Optional voice extras (`pip install -e ".[voice]"`)
-
-| Package          | Purpose                                          |
-|-------------------|---------------------------------------------------|
-| `faster-whisper`  | Local speech-to-text transcription (F5)             |
-| `sounddevice`      | Microphone audio capture                             |
-| `numpy`             | Audio buffer processing for STT                        |
-| `edge-tts`           | Text-to-speech playback of AI responses (F6)              |
-
----
-
-## 5. ⚙️ Modern Installation & Setup
-
-This project has moved past shell/batch launch scripts. It's now a proper Python package defined by `pyproject.toml`, meaning it installs like any other CLI tool and registers a real executable on your system.
-
-### 🚀 Fastest way — install from PyPI
-
-If you just want to use the tool, skip everything below and run:
-
-```bash
-pip install multi-model-term-ai
-```
-
-or, for a true global install outside any virtual environment:
-
-```bash
-pipx install multi-model-term-ai
-```
-
-Either way, you still need an OpenRouter API key — on first launch, a setup screen opens automatically and walks you through getting one and pasting it in, so you don't need to touch a `.env` file by hand. Then launch with:
+Term-AI brings a multi-model AI workspace directly into the terminal. It combines a responsive **Textual TUI**, **LangChain** orchestration, and **OpenRouter** model discovery in a real Python package that launches globally with one command:
 
 ```bash
 ai-agent
 ```
 
-### 🛠️ Installing from source (for contributors / latest main)
+The project goes beyond a single chat script. It includes live model discovery, resilient catalog caching, conversation memory, optional local tools, voice input/output, first-run credential setup, and automated PyPI publishing.
 
-Want to modify the code, or run the very latest unreleased changes? Install from source instead:
+## Demo
 
-#### Step 1 — Clone the repository
+<div align="center">
+
+https://github.com/user-attachments/assets/963743da-e99f-45b9-a973-7f7fde73c385
+
+<img src="asset/newupdated.png" alt="Term-AI terminal interface" width="850" />
+
+</div>
+
+## Features
+
+### Terminal-native AI workspace
+
+- Responsive mouse-and-keyboard Textual interface.
+- Markdown-rendered answers with headings, lists, links, and code blocks.
+- Session conversation history and one-key memory clearing.
+- Expandable rich input panel for larger prompts and pasted content.
+- Reply copying directly from the terminal UI.
+- Async worker execution so network operations do not freeze the interface.
+
+### Dynamic multi-model routing
+
+- Fetches the current OpenRouter model catalog instead of hardcoding model names.
+- Filters for free models that can produce text-chat output.
+- Excludes image, video, music, Whisper, and TTS-only model families.
+- Displays context-window and vision capability information.
+- Sorts compatible models by context length.
+- Uses a six-hour local catalog cache for faster startup and offline resilience.
+- Falls back to OpenRouter's free router when live discovery and cache are unavailable.
+
+### Optional local agent tools
+
+Agent Mode adds explicit slash commands:
+
+```text
+/shell <command>
+/read  <path>
+/write <path> <content>
+/fetch <url>
+```
+
+Shell execution uses asynchronous subprocesses, captures stdout/stderr, enforces a timeout, and presents a confirmation workflow before execution.
+
+### Voice input and output
+
+- Local speech-to-text with `faster-whisper`.
+- Non-blocking microphone capture using `sounddevice`.
+- CPU-friendly Whisper `tiny` model with `int8` inference.
+- Neural text-to-speech through `edge-tts`.
+- Cross-platform playback support.
+- Independent controls for recording, TTS toggle, and immediate speech cancellation.
+
+### Packaging and delivery
+
+- Modern `pyproject.toml` package configuration.
+- Console entry point: `ai-agent`.
+- Core and optional voice dependency groups.
+- PyPI distribution as `multi-model-term-ai`.
+- GitHub Actions workflow for wheel/sdist builds and trusted PyPI publishing.
+- Secure `.env` credential handling with a guided first-run API-key screen.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U[User] --> T[Textual TUI]
+    T --> W[Async worker]
+    W --> L[LangChain orchestration]
+    L --> O[OpenRouter chat model]
+
+    T --> M[Dynamic model selector]
+    M --> C{Catalog source}
+    C -->|Live| API[OpenRouter models API]
+    C -->|Cached| CACHE[6-hour local cache]
+    C -->|Unavailable| FALLBACK[Free-router fallback]
+
+    T --> A{Agent Mode}
+    A --> SH[/shell]
+    A --> R[/read]
+    A --> WR[/write]
+    A --> F[/fetch]
+
+    T --> V{Voice Mode}
+    V --> STT[faster-whisper STT]
+    V --> TTS[edge-tts output]
+```
+
+### Module responsibilities
+
+| Module | Responsibility |
+|---|---|
+| `ai_terminal/__main__.py` | Textual application, screens, conversation flow, tools, and voice engine |
+| `ai_terminal/open_router.py` | Live model discovery, compatibility filtering, caching, and fallback routing |
+| `pyproject.toml` | Package metadata, dependencies, optional extras, and CLI entry point |
+| `.github/workflows/publish.yaml` | Build and trusted PyPI release automation |
+
+## Engineering highlights
+
+### Non-blocking UI architecture
+
+LLM requests, speech transcription, TTS generation, web access, and subprocess operations are kept outside the main Textual event loop. The interface remains usable while longer operations run.
+
+### Capability-aware model filtering
+
+A free model is not automatically a chat model. Term-AI checks OpenRouter architecture metadata and applies an additional model-family filter to prevent incompatible image, audio, video, or music models from appearing in the chat selector.
+
+```python
+output_modalities = architecture.get("output_modalities")
+if output_modalities:
+    return "text" in output_modalities
+```
+
+### Resilient model discovery
+
+```text
+Live OpenRouter catalog
+        ↓ unavailable
+Fresh local cache
+        ↓ unavailable
+Emergency free-router fallback
+```
+
+This design avoids making application startup entirely dependent on one catalog request.
+
+### Progressive enhancement
+
+The core assistant works without voice packages. STT and TTS are optional extras, detected at runtime, so users can choose a lightweight text-only installation or the complete voice experience.
+
+## Installation
+
+### Install from PyPI
+
+The recommended isolated installation uses `pipx`:
+
+```bash
+pipx install multi-model-term-ai
+ai-agent
+```
+
+Standard pip installation is also supported:
+
+```bash
+pip install multi-model-term-ai
+ai-agent
+```
+
+### Install with voice support
+
+```bash
+pipx install "multi-model-term-ai[voice]"
+```
+
+Or from source:
 
 ```bash
 git clone https://github.com/Devesh-tiw/Term-AI.git
 cd Term-AI
-```
-
-#### Step 2 — Create and activate a virtual environment
-
-**🐧 Linux / macOS**
-```bash
 python3 -m venv venv
 source venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[voice]"
+ai-agent
 ```
 
-**🪟 Windows (PowerShell)**
-```powershell
-python -m venv venv
-venv\Scripts\Activate.ps1
-```
+> On Linux, microphone capture may require PortAudio and speech playback requires an available player such as `ffplay`, `mpg123`, or `aplay`.
 
-#### Step 3 — Configure your environment variables 🔐
-
-Copy the provided example file and fill in your own OpenRouter API key:
+Example for Ubuntu/Debian:
 
 ```bash
-cp .env.example .env       # Linux/macOS
-copy .env.example .env     # Windows
+sudo apt install portaudio19-dev ffmpeg
 ```
 
-Open `.env` and add your key:
+## Configuration
+
+Term-AI requires an OpenRouter API key. The first-run setup screen can save it locally, or configure it manually:
+
+```bash
+cp .env.example .env
+```
 
 ```env
-OPENROUTER_API_KEY=your_api_key_here
+OPENROUTER_API_KEY=your_openrouter_api_key
 ```
 
-> ⚠️ `.env` is git-ignored by default — never commit real credentials. `python-dotenv` loads this file automatically at runtime via `load_dotenv()`.
->
-> **Prefer not to edit `.env` by hand?** You can skip this step entirely — if `OPENROUTER_API_KEY` isn't set when the app launches, a one-time setup screen opens automatically and walks you through getting a key and pasting it in, saving it to `.env` for you.
+Create a key at [openrouter.ai/keys](https://openrouter.ai/keys).
 
-#### Step 4 — Install the package 📦
+Never commit `.env`, API keys, or other credentials.
 
-```bash
-pip install -e .
-```
+## Usage
 
-The `-e` (editable) flag installs the project in development mode — pointing directly at your local source — while `pip` reads `pyproject.toml` to register the console entry point.
-
-**Want voice features too?** Install with the optional `voice` extra, which pulls in `faster-whisper`, `sounddevice`, `numpy`, and `edge-tts`:
-
-```bash
-pip install -e ".[voice]"
-```
-
-> ℹ️ On first launch, the Whisper model preloads in a background thread (`on_mount`) so the F5 voice key is ready immediately instead of stalling on first use.
-
-#### Step 5 — Launch it from anywhere
-
-Once installed, forget `python ai_app.py` or `./launch.sh` entirely. The package registers a global command:
+Launch from any directory after installation:
 
 ```bash
 ai-agent
 ```
 
-You can now run `ai-agent` from **any directory**, in any shell session, as long as your virtual environment is active.
+### Keyboard controls
 
-#### (Optional) True global installation with pipx
+| Key | Action |
+|---|---|
+| `Ctrl+C` | Quit |
+| `Ctrl+L` | Clear conversation memory |
+| `Ctrl+P` | Toggle the rich input panel |
+| `Ctrl+Y` | Copy the latest reply |
+| `F5` | Start/stop voice recording |
+| `F6` | Toggle TTS ON/OFF |
+| `F7` | Toggle Agent Mode |
+| `F8` | Stop current speech |
 
-If you'd like `ai-agent` available system-wide, outside of any virtual environment, use [`pipx`](https://pypa.github.io/pipx/):
+## Agent Mode
 
-```bash
-pipx install .
+Enable Agent Mode with `F7`, then use explicit commands.
+
+### Run a command
+
+```text
+/shell python --version
 ```
 
-`pipx` installs the package into its own isolated environment while still exposing the `ai-agent` command globally — giving you a real, standalone OS-level CLI tool.
+### Read a file
+
+```text
+/read pyproject.toml
+```
+
+### Write a file
+
+```text
+/write notes.txt Project notes from Term-AI
+```
+
+### Fetch a webpage
+
+```text
+/fetch https://example.com
+```
+
+> Agent tools operate on the local machine and are not a security sandbox. Review commands and paths carefully, especially when working in repositories containing credentials or sensitive files.
+
+## Voice Mode
+
+1. Press `F5` to begin recording.
+2. Press `F5` again to stop and transcribe locally.
+3. Review or submit the transcribed prompt.
+4. Press `F6` to enable spoken AI replies.
+5. Press `F8` to stop speech immediately.
+
+The Whisper model is loaded lazily and can also be preloaded to reduce first-transcription latency.
+
+## Model discovery and caching
+
+The OpenRouter integration stores compatible free-model metadata at:
+
+```text
+~/.cache/ai-terminal-app/free_models_cache.json
+```
+
+The cache expires after six hours. Model entries are filtered using:
+
+- Prompt and completion pricing.
+- Output modality metadata.
+- Fallback modality strings.
+- Known non-chat family patterns.
+- Valid model identifiers.
+
+The cache contains public model metadata, never the API key.
+
+## Project structure
+
+```text
+Term-AI/
+├── ai_terminal/
+│   ├── __init__.py
+│   ├── __main__.py
+│   └── open_router.py
+├── asset/
+│   └── newupdated.png
+├── .github/
+│   └── workflows/
+│       └── publish.yaml
+├── .env.example
+├── .gitignore
+├── pyproject.toml
+├── README.md
+└── requirements.txt
+```
+
+## Build and release
+
+Build locally:
+
+```bash
+python -m pip install --upgrade build
+python -m build
+```
+
+The release workflow:
+
+1. Checks out the repository.
+2. Builds source and wheel distributions on Python 3.12.
+3. Uploads distribution artifacts.
+4. Publishes to PyPI through GitHub's trusted-publishing/OIDC flow.
+
+The workflow runs on a published GitHub release or manual dispatch.
+
+## Current limitations
+
+- Conversation memory is session-local and is not persisted after exit.
+- OpenRouter response time and model availability depend on third-party services.
+- The model selector currently focuses on free text-chat-capable models.
+- TTS requires network access and an available local audio player.
+- The Whisper model has an initial download/load cost.
+- Agent tools are local utilities, not a sandboxed autonomous execution environment.
+- Automated unit and integration coverage is still a roadmap item.
+
+## Roadmap
+
+- [ ] Token-by-token response streaming
+- [ ] Persistent and selectable conversation sessions
+- [ ] Sandboxed tool execution with workspace boundaries
+- [ ] Tool permission profiles and audit history
+- [ ] Configurable Whisper model and TTS voice selection
+- [ ] Model search, favorites, and capability filters
+- [ ] Automated unit, integration, and packaging tests
+- [ ] Structured logging and performance telemetry
+- [ ] Plugin interface for custom tools and providers
+
+## Contributing
+
+Contributions are welcome for bug fixes, accessibility, provider integrations, test coverage, packaging, and tool safety.
+
+```bash
+git clone https://github.com/Devesh-tiw/Term-AI.git
+cd Term-AI
+python3 -m venv venv
+source venv/bin/activate
+python -m pip install -e ".[voice]"
+```
+
+Create a focused branch, document the change, and open a pull request with reproduction or verification steps.
+
+## Security
+
+- Keep `.env` out of version control.
+- Never paste API keys into prompts, screenshots, issues, or terminal recordings.
+- Treat `/shell` and `/write` as privileged local operations.
+- Review fetched content before using it in subsequent commands.
+- Revoke and rotate a key immediately if it is exposed.
+
+## License
+
+The package metadata declares the MIT License. Add a root `LICENSE` file before the next release so repository and package metadata remain aligned.
 
 ---
 
-## 6. ⌨️ Keybindings & Usage
+<div align="center">
 
-Launch the assistant with `ai-agent` and start chatting immediately.
+**Term-AI demonstrates production-style Python packaging, asynchronous UI engineering, resilient API integration, optional local inference, agent tooling, and automated delivery—inside a terminal-native experience.**
 
-| Key            | Action                                                              |
-|-----------------|--------------------------------------------------------------------------|
-| `Enter`          | Submit your prompt to the AI                                              |
-| `Ctrl + L`        | Clear conversation memory                                                  |
-| `Ctrl + P`         | Toggle the rich input panel (paste code, docs, images, or file paths)        |
-| `Ctrl + Y`          | Copy the last AI reply to your clipboard                                      |
-| `Ctrl + C`           | Quit the application                                                          |
-| `F5`                  | Toggle voice recording — transcribes via local Whisper and sends automatically, no `Enter` needed |
-| `F6`                    | Toggle text-to-speech — AI responses are spoken aloud via `edge-tts`             |
-| `F7`                      | Toggle Agent mode (enables the slash-command tools below)                          |
-| 🖱️ Mouse                   | Scroll response history, click to focus input, and navigate the UI                    |
-
-> Note: Agent mode toggling moved from `Ctrl + A` to `F7` due to a terminal-emulator key conflict.
-
-Responses stream in and render live as Markdown — code blocks, headings, and lists all display formatted, right in your terminal, with the full transcript preserved across turns.
-
-### 🛠️ Agent Mode — Slash Commands
-
-With Agent mode on (`F7`), the following tools are available directly from the input line:
-
-| Command                 | Action                                   |
-|---------------------------|---------------------------------------------|
-| `/shell <cmd>`             | Run a shell command                            |
-| `/read <path>`               | Read a file                                       |
-| `/write <path> <text>`         | Write a file                                         |
-| `/fetch <url>`                    | Fetch a webpage as cleaned text                         |
-
----
-
-## 7. 🧾 What's New in v2.1
-
-- **Fixed model loading** — `openrouter_models.py` now uses a relative-import-first, absolute-import-fallback pattern, resolving a silent failure that occurred under packaged execution.
-- **Fixed chat memory not rendering** — the transcript now accumulates in `self.visible_transcript` and re-renders in full each turn, instead of each reply overwriting the previous one.
-- **Fixed voice "stuck transcribing"** — the Whisper model now preloads at startup instead of lazy-loading on first `F5` press, plus a 25s hard timeout with a clear error if transcription genuinely stalls.
-- **Fixed non-chat models appearing in the picker** — added `_is_text_chat_model()` plus a regex safety net to exclude music/image/TTS/whisper models (e.g. Lyria) that were slipping past the free-tier filter.
-- **Voice now sends automatically** — transcription is wired into a shared `_submit_prompt()` method, so speaking a prompt no longer requires an extra `Enter` press.
-- **Added a guided first-run setup screen** — if no API key is found on launch, a two-step wizard walks you through getting one from OpenRouter and saving it, instead of failing with a raw error.
-- **Added one-key copy** — `Ctrl + Y` copies the last AI reply straight to your clipboard.
-- **Published to PyPI** as `multi-model-term-ai`, so `pip install multi-model-term-ai` now works without cloning the repo.
-
----
-
-## 8. 🛣️ Roadmap
-
-ai-terminal-app is under active development. Planned upgrades include:
-
-- 💾 **Permanent Database Memory** — Replacing in-memory-only conversation state with a persistent **SQLite + LangChain memory** backend, so context and chat history survive across sessions and restarts.
-- 🖼️ **Real Multimodal Image Support** — Wiring image input properly into vision-capable models via proper multipart message construction, replacing the current placeholder that only embeds a base64-length note rather than the actual image content.
-
-Contributions, issues, and feature requests are always welcome. 🌟
-
----
-
-<p align="center">
-  <strong>Developed by Devesh Tiwari</strong><br/>
-  <em>Amrita Vishwa Vidyapeetham</em>
-</p>
+</div>
