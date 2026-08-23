@@ -107,10 +107,10 @@ flowchart LR
     C -->|Unavailable| FALLBACK[Free-router fallback]
 
     T --> A{Agent Mode}
-    A --> SH[/shell]
-    A --> R[/read]
-    A --> WR[/write]
-    A --> F[/fetch]
+    A --> SH["/shell command"]
+    A --> R["/read file"]
+    A --> WR["/write file"]
+    A --> F["/fetch URL"]
 
     T --> V{Voice Mode}
     V --> STT[faster-whisper STT]
