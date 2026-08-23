@@ -11,7 +11,7 @@
 ![Textual](https://img.shields.io/badge/UI-Textual-7B42BC)
 ![LangChain](https://img.shields.io/badge/Orchestration-LangChain-1C3C3C)
 ![OpenRouter](https://img.shields.io/badge/Models-OpenRouter-6467F2)
-![License](https://img.shields.io/badge/License-MIT-green)
+
 
 [Demo](#demo) · [Features](#features) · [Architecture](#architecture) · [Installation](#installation) · [Agent tools](#agent-mode) · [Voice](#voice-mode)
 
