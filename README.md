@@ -130,6 +130,39 @@ Repeating reminders supported.
 - Context **auto-compaction**: old turns are summarised so the conversation
   never overflows the model's window.
 
+### 🆓 Three FREE providers — never get blocked
+
+| Provider | Free key from | Free limits | Models |
+|---|---|---|---|
+| **OpenRouter** (default) | [openrouter.ai/settings/keys](https://openrouter.ai/settings/keys) | ~50 req/day (1000/day after one-time $10 credit) | every free model, live catalog |
+| **Google Gemini** | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) | generous daily free tier, vision | Gemini 2.5 Flash & more |
+| **Groq** | [console.groq.com/keys](https://console.groq.com/keys) | free & ultra-fast | Llama 3.3 70B, GPT-OSS 120B |
+
+```bash
+/provider            # see all three + which key is set
+/provider gemini     # switch (past key is verified live — no restart)
+/provider groq
+/key                 # paste or replace the key anytime
+```
+
+**FREE-first auto-rescue:** if your current provider is exhausted (429) and you
+have a key for another one, Term-AI **automatically switches and answers** —
+you'll see `🔁 auto-switched to Google Gemini (free)` above the reply.
+
+**Paste-with-quotes bug — fixed:** keys pasted like `"sk-or-…"` (with quotes)
+or with stray spaces are cleaned automatically before saving; the setup screen
+verifies every key against the provider live before accepting it.
+
+### 🗑️ Your data, your call
+
+```bash
+/delete history      # wipe ALL chats & messages (memories/notes kept)
+/delete session 3    # delete one chat
+/delete memories | notes | todos | reminders
+/delete all          # full reset
+```
+Every delete shows a confirmation — nothing is removed without your ✅.
+
 ### 🧭 Multi-model, zero-friction
 - Live discovery of **every free OpenRouter model**, filtered to real
   text-chat models, tagged with context size and vision support.
@@ -204,7 +237,7 @@ it asks about anything risky — it listens.
 | `/todo <task>` · `/todos` · `/done <id>` | To-dos |
 | `/tools` | The full tool registry |
 | `/shell <cmd>` · `/read <p>` · `/write <p> <t>` · `/fetch <url>` | Direct tools |
-| `/model <id>` · `/models` | Model control |
+| `/model <id>` · `/models` · `/provider` · `/key` | Model & provider control |
 | `/name <name>` · `/config` · `/status` · `/doctor` | Assistant settings & health |
 
 **Keys:** `F5` record · `F6` TTS · `F7` agent · `F8` stop TTS · `F9` stop agent
