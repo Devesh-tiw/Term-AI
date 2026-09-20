@@ -25,7 +25,7 @@ from .persona import EXTRACTION_PROMPT
 
 if TYPE_CHECKING:  # pragma: no cover
     from .llm import OpenRouterClient
-    from ..config import Config
+    from .config import Config
 
 logger = logging.getLogger(__name__)
 

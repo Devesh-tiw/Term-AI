@@ -27,7 +27,7 @@ from typing import AsyncIterator, TYPE_CHECKING
 from .persona import build_agent_system_prompt
 
 if TYPE_CHECKING:  # pragma: no cover
-    from ..config import Config
+    from .config import Config
     from .llm import OpenRouterClient
     from .memory import MemoryManager
     from .tools import ToolBox
