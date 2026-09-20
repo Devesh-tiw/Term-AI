@@ -4,41 +4,62 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "multi-model-term-ai"
-version = "2.1.0"
-description = "A multi-model AI terminal assistant with voice, rich input panel, and local agent tools"
+version = "3.0.0"
+description = "Term-AI v3 — an autonomous terminal AI assistant: SQL chat memory, long-term user memory, multi-step agent, 25+ tools, reminders, voice"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [
     {name = "Devesh Tiwari"}
 ]
+keywords = ["ai", "assistant", "terminal", "cli", "agent", "openrouter", "textual", "voice", "sqlite", "autonomous"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Utilities",
+]
 
 dependencies = [
     # TUI
     "textual>=0.70.0",
 
-    # LangChain core
-    "langchain>=0.2.0",
-    "langchain-core>=0.2.0",
-    "langchain-openrouter>=0.1.0",
-
-    # Env + HTTP
-    "python-dotenv>=1.0.0",
+    # LLM routing (native OpenRouter client — no heavy LangChain stack)
     "httpx>=0.27.0",
+
+    # Web tools
     "beautifulsoup4>=4.12.0",
+
+    # Env
+    "python-dotenv>=1.0.0",
 ]
 
 [project.optional-dependencies]
-# Voice engine — install with:  pip install -e ".[voice]"
+# Voice engine — install with:  pip install "multi-model-term-ai[voice]"
 voice = [
     "faster-whisper>=1.0.0",
     "sounddevice>=0.4.6",
     "numpy>=1.24.0",
     "edge-tts>=6.1.0",
 ]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Devesh-tiw/Term-AI"
+Repository = "https://github.com/Devesh-tiw/Term-AI"
+Issues = "https://github.com/Devesh-tiw/Term-AI/issues"
 
 [project.scripts]
 ai-agent = "ai_terminal.__main__:main"
+term-ai = "ai_terminal.__main__:main"
 
 [tool.setuptools]
 packages = ["ai_terminal"]

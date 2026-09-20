@@ -1,41 +1,77 @@
-import os
-import re
+"""
+Term-AI v3 — Autonomous Assistant Edition.
+
+A terminal AI that behaves like ChatGPT but can actually DO things:
+  * every chat stored in SQL (SQLite) — resume/search/export any time
+  * long-term memory about you, learned automatically, recalled forever
+  * a real autonomous agent: plans → uses tools → self-corrects → finishes
+  * reminders, notes, to-dos, web search, system control, voice in & out
+"""
+from __future__ import annotations
+
 import asyncio
-import base64
+import json
+import os
+import platform
+import re
+import subprocess
 import tempfile
 import threading
+import time
 import webbrowser
-import platform
-import subprocess
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
+
 from dotenv import load_dotenv
 
-current_dir = os.path.dirname(os.path.abspath(__file__))
-root_dir    = os.path.dirname(current_dir)
-load_dotenv(os.path.join(root_dir, ".env"))
+from .config import app_dir, export_dir, get_config
+from .db import Database, estimate_tokens
+from .llm import (LLMAuthError, LLMError, OpenRouterClient,
+                  chat_with_failover, image_part, stream_with_failover,
+                  text_part)
+from .memory import MemoryManager
+from .agent import AutonomousAgent
+from .scheduler import (ReminderScheduler, parse_when,
+                        send_desktop_notification)
+from .tools import ToolBox, danger_reason
+from .persona import (COMPACTION_PROMPT, TITLE_PROMPT, build_system_prompt,
+                      title_from_message)
 
-from textual.app        import App, ComposeResult
-from textual.containers import VerticalScroll, Container, Horizontal, Vertical
-from textual.screen     import Screen, ModalScreen
-from textual.widgets    import (
-    Header, Footer, Input, Markdown, Static, Select,
-    TextArea, Switch, Button,
-)
-from textual            import work
-from textual.reactive   import reactive
+# .env discovery: project dir → app dir → cwd
+for _env_candidate in (Path(__file__).resolve().parent.parent / ".env",
+                       app_dir() / ".env",
+                       Path.cwd() / ".env"):
+    if _env_candidate.exists():
+        load_dotenv(_env_candidate)
+        break
+
+from textual import work
+from textual.app import App, ComposeResult
+from textual.containers import Container, Horizontal, Vertical, VerticalScroll
+from textual.reactive import reactive
+from textual.screen import ModalScreen, Screen
+from textual.widgets import (Button, Footer, Header, Input, Markdown, Select,
+                             Static, Switch, TextArea)
 
 OPENROUTER_KEYS_URL = "https://openrouter.ai/keys"
 
-from langchain_openrouter    import ChatOpenRouter
-from langchain_core.messages import SystemMessage, HumanMessage
 try:
-    import httpx
-    from bs4 import BeautifulSoup
-    WEB_AVAILABLE = True
-except ImportError:
-    WEB_AVAILABLE = False
+    from .open_router import aget_available_models, aget_model_catalog
+    DYNAMIC_MODELS = True
+except ImportError:  # pragma: no cover
+    DYNAMIC_MODELS = False
 
+    async def aget_available_models(*a, **kw):
+        return [("OpenRouter Auto-Free Router", "openrouter/free")]
+
+    async def aget_model_catalog(*a, **kw):
+        return [{"label": "OpenRouter Auto-Free Router",
+                 "id": "openrouter/free", "vision": False, "context": 0}]
+
+# --------------------------------------------------------------------------- #
+#  Optional voice stack
+# --------------------------------------------------------------------------- #
 try:
     import sounddevice as sd
     import numpy as np
@@ -55,62 +91,42 @@ try:
 except ImportError:
     TTS_AVAILABLE = False
 
-try:
-    from .open_router import get_available_models, aget_available_models
-    DYNAMIC_MODELS = True
-except ImportError:
-    try:
-        from .open_router import get_available_models, aget_available_models
-        DYNAMIC_MODELS = True
-    except ImportError:
-        DYNAMIC_MODELS = False
 
-
-
+# --------------------------------------------------------------------------- #
+#  Voice engine (kept from v2, config-driven voice + auto-listen)
+# --------------------------------------------------------------------------- #
 class VoiceEngine:
-    """
-    STT: faster-whisper (local, offline, tiny model ~75MB).
-    TTS: edge-tts (Microsoft Azure voices, free, async, excellent quality).
+    """STT: faster-whisper (local, offline). TTS: edge-tts (free, async)."""
 
-    Install:
-        pip install faster-whisper sounddevice numpy edge-tts
-    """
+    SAMPLE_RATE = 16_000
 
-    WHISPER_MODEL_SIZE = "tiny"   
-    SAMPLE_RATE        = 16_000  
-    TTS_VOICE          = "en-US-AriaNeural"  
-
-    def __init__(self):
+    def __init__(self, tts_voice: str = "en-US-AriaNeural"):
+        self.TTS_VOICE = tts_voice
         self._whisper: "WhisperModel | None" = None
-        self._recording       = False
+        self._recording = False
         self._recorded_frames: list = []
-        self._tts_enabled     = False
-        self._tts_proc = None 
-        self._record_lock     = threading.Lock()
-        self.model_ready      = False   
-    # press F5, it's instant.
+        self._tts_enabled = False
+        self._tts_proc = None
+        self._record_lock = threading.Lock()
+        self.model_ready = False
+
     def preload_whisper(self) -> None:
         if not WHISPER_AVAILABLE:
             return
         if self._whisper is None:
-            self._whisper = WhisperModel(
-                self.WHISPER_MODEL_SIZE,
-                device="cpu",
-                compute_type="int8",
-            )
+            self._whisper = WhisperModel("tiny", device="cpu",
+                                         compute_type="int8")
         self.model_ready = True
 
     def _get_whisper(self):
         if self._whisper is None:
             if not WHISPER_AVAILABLE:
-                raise RuntimeError("faster-whisper not installed. Run: pip install faster-whisper")
-            self._whisper = WhisperModel(
-                self.WHISPER_MODEL_SIZE,
-                device="cpu",
-                compute_type="int8",
-            )
+                raise RuntimeError("faster-whisper not installed")
+            self._whisper = WhisperModel("tiny", device="cpu",
+                                         compute_type="int8")
             self.model_ready = True
         return self._whisper
+
     def start_recording(self) -> bool:
         if not AUDIO_AVAILABLE:
             return False
@@ -124,16 +140,12 @@ class VoiceEngine:
             if self._recording:
                 self._recorded_frames.append(indata.copy())
 
-        self._stream = sd.InputStream(
-            samplerate=self.SAMPLE_RATE,
-            channels=1,
-            dtype="float32",
-            callback=_callback,
-        )
+        self._stream = sd.InputStream(samplerate=self.SAMPLE_RATE, channels=1,
+                                      dtype="float32", callback=_callback)
         self._stream.start()
         return True
 
-    def stop_recording(self) -> "np.ndarray | None":
+    def stop_recording(self):
         if not AUDIO_AVAILABLE:
             return None
         with self._record_lock:
@@ -144,14 +156,16 @@ class VoiceEngine:
             return None
         return np.concatenate(self._recorded_frames, axis=0).flatten()
 
-    async def transcribe(self, audio: "np.ndarray") -> str:
+    async def transcribe(self, audio) -> str:
         if not WHISPER_AVAILABLE:
             return ""
         loop = asyncio.get_event_loop()
+
         def _run():
             model = self._get_whisper()
-            segments, _ = model.transcribe(audio, language="en", beam_size=1)
+            segments, _ = model.transcribe(audio, beam_size=1)
             return " ".join(s.text for s in segments).strip()
+
         return await loop.run_in_executor(None, _run)
 
     async def speak(self, text: str) -> None:
@@ -160,44 +174,36 @@ class VoiceEngine:
         try:
             with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as f:
                 tmp_path = f.name
-
-            communicate = edge_tts.Communicate(text, self.TTS_VOICE)
+            communicate = edge_tts.Communicate(text[:2000], self.TTS_VOICE)
             await communicate.save(tmp_path)
 
             system = platform.system()
             if system == "Darwin":
-
                 player_cmd = ["afplay", tmp_path]
             elif system == "Windows":
-                player_cmd = [
-                    "powershell", "-c",
-                    f"(New-Object Media.SoundPlayer '{tmp_path}').PlaySync()"
-                ]
+                player_cmd = ["powershell", "-c",
+                              f"(New-Object Media.SoundPlayer "
+                              f"'{tmp_path}').PlaySync()"]
             else:
-                for player in ["mpg123", "ffplay", "aplay"]:
-                    if subprocess.run(
-                        ["which", player],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    ).returncode == 0:
-                        if player == "mpg123":
-                            player_cmd = ["mpg123", "-q", tmp_path]
-                        elif player == "ffplay":
-                            player_cmd = [
-                                "ffplay", "-nodisp", "-autoexit",
-                                "-loglevel", "quiet", tmp_path,
-                            ]
-                        else:
-                            player_cmd = ["aplay", tmp_path]
+                player_cmd = None
+                for player, args in (
+                    ("mpg123", ["mpg123", "-q", tmp_path]),
+                    ("ffplay", ["ffplay", "-nodisp", "-autoexit",
+                                "-loglevel", "quiet", tmp_path]),
+                    ("aplay", ["aplay", tmp_path]),
+                ):
+                    if subprocess.run(["which", player],
+                                      stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL
+                                      ).returncode == 0:
+                        player_cmd = args
                         break
-                else:
+                if player_cmd is None:
                     player_cmd = ["aplay", tmp_path]
 
             proc = await asyncio.create_subprocess_exec(
-                *player_cmd,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
+                *player_cmd, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL)
             self._tts_proc = proc
             try:
                 await proc.wait()
@@ -207,7 +213,6 @@ class VoiceEngine:
             finally:
                 self._tts_proc = None
                 Path(tmp_path).unlink(missing_ok=True)
-
         except Exception:
             pass
 
@@ -225,229 +230,82 @@ class VoiceEngine:
         return self._tts_enabled
 
 
-
-class LocalAgent:
-    """
-    Slash commands:
-        /shell <cmd>           – run a shell command
-        /read  <path>          – read a file from disk
-        /write <path> <text>   – write text to a file
-        /fetch <url>           – fetch a URL and return cleaned text
-    """
-
-    @staticmethod
-    async def run_shell(command: str) -> str:
-        try:
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
-            out = stdout.decode(errors="replace").strip()
-            err = stderr.decode(errors="replace").strip()
-            parts = []
-            if out:
-                parts.append(f"**stdout:**\n```\n{out}\n```")
-            if err:
-                parts.append(f"**stderr:**\n```\n{err}\n```")
-            if not parts:
-                parts.append(f"*(exited {proc.returncode} — no output)*")
-            return "\n\n".join(parts)
-        except asyncio.TimeoutError:
-            return "❌ **Timeout** — command took > 30 s."
-        except Exception as e:
-            return f"❌ **Shell error:** {e}"
-
-    @staticmethod
-    async def read_file(path: str) -> str:
-        try:
-            p = Path(path).expanduser().resolve()
-            if not p.exists():
-                return f"❌ Not found: `{p}`"
-            if p.stat().st_size > 5 * 1024 * 1024:
-                return f"❌ Too large (> 5 MB): `{p}`"
-            content = p.read_text(errors="replace")
-            lang = p.suffix.lstrip(".") or "text"
-            return f"**File:** `{p}`\n\n```{lang}\n{content}\n```"
-        except Exception as e:
-            return f"❌ **Read error:** {e}"
-
-    @staticmethod
-    async def write_file(path: str, text: str) -> str:
-        try:
-            p = Path(path).expanduser().resolve()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text)
-            return f"✅ Written **{len(text):,}** chars → `{p}`"
-        except Exception as e:
-            return f"❌ **Write error:** {e}"
-
-    @staticmethod
-    async def fetch_url(url: str) -> str:
-        if not WEB_AVAILABLE:
-            return "❌ Install httpx + beautifulsoup4: `pip install httpx beautifulsoup4`"
-        try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=15) as client:
-                resp = await client.get(url, headers={"User-Agent": "ai-terminal-agent/2.1"})
-                resp.raise_for_status()
-            soup = BeautifulSoup(resp.text, "html.parser")
-            for tag in soup(["script", "style", "nav", "footer", "aside"]):
-                tag.decompose()
-            text = soup.get_text(separator="\n", strip=True)
-            if len(text) > 8000:
-                text = text[:8000] + "\n\n*[truncated]*"
-            return f"**URL:** {url}\n\n```\n{text}\n```"
-        except Exception as e:
-            return f"❌ **Fetch error:** {e}"
-
-    @staticmethod
-    async def open_app(app_name: str) -> str:
-        app_name = app_name.strip()
-        if not app_name:
-            return "❌ No app name given."
-        system = platform.system()
-        try:
-            if system == "Windows":
-          
-                subprocess.Popen(f'start "" "{app_name}"', shell=True)
-            elif system == "Darwin":
-  
-                subprocess.Popen(["open", "-a", app_name])
-            else:
-                candidate = app_name.lower().replace(" ", "-")
-                subprocess.Popen([candidate])
-            return f"🚀 Opening **{app_name}**…"
-        except Exception as e:
-            return (
-                f"❌ Couldn't open **{app_name}**: {e}\n"
-                f"(On Linux, the app must be on your PATH under that exact name.)"
-            )
-
-    @staticmethod
-    async def play_on_spotify(query: str) -> str:
-        query = query.strip()
-        if not query:
-            return "❌ No song/artist given."
-        try:
-            opened = webbrowser.open(f"spotify:search:{quote(query)}")
-            if not opened:
-                # Fallback: open the web player instead of failing silently.
-                webbrowser.open(f"https://open.spotify.com/search/{quote(query)}")
-            return f"🎵 Opening Spotify and searching for **{query}**…"
-        except Exception as e:
-            return f"❌ Couldn't open Spotify: {e}"
-
-
-_SPOTIFY_RE  = re.compile(r"^\s*play\s+(.+?)\s+on\s+spotify\s*$", re.IGNORECASE)
-_OPEN_APP_RE = re.compile(r"^\s*open\s+(?:the\s+)?([A-Za-z0-9 _\-]{2,30}?)(?:\s+app)?\s*$", re.IGNORECASE)
-
-_AGENT_CMD_LINE_RE = re.compile(r"^\s*(/shell|/read|/write|/fetch)\s+(.+)$", re.MULTILINE)
+# --------------------------------------------------------------------------- #
+#  Quick local actions (no LLM round-trip)
+# --------------------------------------------------------------------------- #
+_SPOTIFY_RE = re.compile(r"^\s*play\s+(.+?)\s+on\s+(spotify|youtube)\s*$",
+                         re.IGNORECASE)
+_OPEN_APP_RE = re.compile(
+    r"^\s*open\s+(?:the\s+)?([A-Za-z0-9 _\-\.]{2,40}?)(?:\s+app)?\s*$",
+    re.IGNORECASE)
 
 
 def match_local_action(text: str):
-    """Return ('spotify'|'open_app', target) if the prompt is a direct local
-    command, else None. Deliberately conservative — only matches short,
-    command-shaped phrases, not general conversation."""
     text = text.strip()
     if not text or len(text.split()) > 8:
         return None
     m = _SPOTIFY_RE.match(text)
     if m:
-        return ("spotify", m.group(1).strip())
+        return ("music", m.group(1).strip(), m.group(2).lower())
     m = _OPEN_APP_RE.match(text)
     if m:
         target = m.group(1).strip()
-        if len(target.split()) > 3:
+        if len(target.split()) > 3 or target.lower() in ("your", "my"):
             return None
-        return ("open_app", target)
+        return ("open_app", target, None)
     return None
 
 
-FALLBACK_MODELS = [
-    ("OpenRouter Auto-Free Router", "openrouter/free"),
-]
-
-
-
+# --------------------------------------------------------------------------- #
+#  Screens
+# --------------------------------------------------------------------------- #
 class ApiKeyScreen(Screen):
-    """
-    Shown automatically on first launch when OPENROUTER_API_KEY is missing.
-
-    Step 1 — how/where to get a free OpenRouter API key.
-    Step 2 — paste the key; it's validated, written to .env, and loaded
-             into the current process so the app works immediately
-             without needing a restart.
-    """
+    """One-time setup: guides the user to a free OpenRouter key."""
 
     CSS = """
-    ApiKeyScreen {
-        align: center middle;
-        background: $surface;
-    }
-    #setup-card {
-        width: 72;
-        height: auto;
-        border: thick $accent;
-        padding: 2 3;
-        background: $panel;
-    }
-    #setup-title {
-        text-style: bold;
-        color: $accent;
-        padding-bottom: 1;
-    }
-    #step-indicator, #step-indicator-2 {
-        color: $text-muted;
-        padding-bottom: 1;
-    }
-    #step1-body, #step2-body {
-        padding-bottom: 1;
-    }
-    #key-input {
-        margin-bottom: 1;
-    }
-    #setup-error {
-        color: $error;
-        padding-bottom: 1;
-    }
-    #step1-buttons, #step2-buttons {
-        height: 3;
-        align-horizontal: right;
-    }
-    #step1-buttons Button, #step2-buttons Button {
-        margin-left: 1;
-    }
+    ApiKeyScreen { align: center middle; background: $surface; }
+    #setup-card { width: 72; height: auto; border: thick $accent;
+                  padding: 2 3; background: $panel; }
+    #setup-title { text-style: bold; color: $accent; padding-bottom: 1; }
+    #step-indicator, #step-indicator-2 { color: $text-muted; padding-bottom: 1; }
+    #step1-body, #step2-body { padding-bottom: 1; }
+    #key-input { margin-bottom: 1; }
+    #setup-error { color: $error; padding-bottom: 1; }
+    #step1-buttons, #step2-buttons { height: 3; align-horizontal: right; }
+    #step1-buttons Button, #step2-buttons Button { margin-left: 1; }
     """
 
     def compose(self) -> ComposeResult:
         with Vertical(id="setup-card"):
-            yield Static("🔑  Welcome to ai-agent — one-time setup", id="setup-title")
-
+            yield Static("🔑  Welcome to Term-AI — one-time setup",
+                         id="setup-title")
             with Vertical(id="step-1"):
-                yield Static("Step 1 of 2 — Get your OpenRouter API key", id="step-indicator")
+                yield Static("Step 1 of 2 — Get your OpenRouter API key",
+                             id="step-indicator")
                 yield Static(
-                    "ai-agent routes every prompt through OpenRouter, which needs "
-                    "a free API key.\n\n"
+                    "Term-AI routes every prompt through OpenRouter, which "
+                    "needs a free API key.\n\n"
                     "1. Create a free account at openrouter.ai\n"
                     "2. Open the Keys page and click 'Create Key'\n"
                     "3. Copy the key (starts with sk-or-...)\n\n"
                     f"{OPENROUTER_KEYS_URL}",
-                    id="step1-body",
-                )
+                    id="step1-body")
                 with Horizontal(id="step1-buttons"):
-                    yield Button("Open openrouter.ai/keys", id="open-browser-btn")
+                    yield Button("Open openrouter.ai/keys",
+                                 id="open-browser-btn")
                     yield Button("Next →", id="next-btn", variant="primary")
-
-            # ── Step 2: enter + save the key (hidden until Next) ────────
             with Vertical(id="step-2"):
-                yield Static("Step 2 of 2 — Enter your API key", id="step-indicator-2")
-                yield Static("Paste the key you copied from OpenRouter below.", id="step2-body")
-                yield Input(placeholder="sk-or-...", password=True, id="key-input")
+                yield Static("Step 2 of 2 — Enter your API key",
+                             id="step-indicator-2")
+                yield Static("Paste the key you copied from OpenRouter below.",
+                             id="step2-body")
+                yield Input(placeholder="sk-or-...", password=True,
+                            id="key-input")
                 yield Static("", id="setup-error")
                 with Horizontal(id="step2-buttons"):
                     yield Button("← Back", id="back-btn")
-                    yield Button("Save & continue", id="save-key-btn", variant="success")
+                    yield Button("Save & continue", id="save-key-btn",
+                                 variant="success")
 
     def on_mount(self) -> None:
         self.query_one("#step-2").display = False
@@ -458,7 +316,7 @@ class ApiKeyScreen(Screen):
             try:
                 webbrowser.open(OPENROUTER_KEYS_URL)
             except Exception:
-                pass  
+                pass
         elif bid == "next-btn":
             self.query_one("#step-1").display = False
             self.query_one("#step-2").display = True
@@ -476,31 +334,25 @@ class ApiKeyScreen(Screen):
     def _save_key(self) -> None:
         error = self.query_one("#setup-error", Static)
         key = self.query_one("#key-input", Input).value.strip()
-
         if not key:
             error.update("❌ Please paste a key first.")
             return
         if not key.startswith("sk-or-"):
-            error.update(
-                "⚠️  That doesn't look like a typical OpenRouter key "
-                "(usually starts with sk-or-) — saving it anyway."
-            )
-
+            error.update("⚠️  That doesn't look like a typical OpenRouter key "
+                         "(usually starts with sk-or-) — saving it anyway.")
         try:
             self._write_env_key(key)
         except Exception as e:
-            error.update(f"❌ Could not save to .env: {e}")
+            error.update(f"❌ Could not save key: {e}")
             return
         os.environ["OPENROUTER_API_KEY"] = key
         self.app.pop_screen()
 
     @staticmethod
     def _write_env_key(key: str) -> None:
-        """Write/replace OPENROUTER_API_KEY in the project's .env file."""
-        env_path = Path(root_dir) / ".env"
+        env_path = app_dir() / ".env"
         lines: list[str] = []
         found = False
-
         if env_path.exists():
             for line in env_path.read_text().splitlines():
                 if line.strip().startswith("OPENROUTER_API_KEY="):
@@ -508,67 +360,39 @@ class ApiKeyScreen(Screen):
                     found = True
                 else:
                     lines.append(line)
-
         if not found:
             lines.append(f"OPENROUTER_API_KEY={key}")
-
+        env_path.parent.mkdir(parents=True, exist_ok=True)
         env_path.write_text("\n".join(lines) + "\n")
 
-class ConfirmCommandScreen(ModalScreen[bool]):
-    """
-    Modal shown in Agent mode before any command the MODEL suggested
-    (extracted from its reply text) is actually executed. Dismisses with
-    True (run it) or False (skip it) via the buttons, or False on Escape.
 
-    Commands the user types themselves (a message starting with "/") are
-    NOT gated by this — this only covers the auto-execution path, since
-    those commands never went through explicit human intent in the first
-    place.
-    """
+class ConfirmCommandScreen(ModalScreen[bool]):
+    """Confirmation gate for dangerous agent-suggested actions."""
 
     CSS = """
-    ConfirmCommandScreen {
-        align: center middle;
-    }
-    #confirm-card {
-        width: 78;
-        height: auto;
-        border: thick $warning;
-        padding: 2 3;
-        background: $panel;
-    }
-    #confirm-title {
-        text-style: bold;
-        color: $warning;
-        padding-bottom: 1;
-    }
-    #confirm-command {
-        background: $surface;
-        padding: 1;
-        margin-bottom: 1;
-    }
-    #confirm-buttons {
-        height: 3;
-        align-horizontal: right;
-    }
-    #confirm-buttons Button {
-        margin-left: 1;
-    }
+    ConfirmCommandScreen { align: center middle; }
+    #confirm-card { width: 78; height: auto; border: thick $warning;
+                    padding: 2 3; background: $panel; }
+    #confirm-title { text-style: bold; color: $warning; padding-bottom: 1; }
+    #confirm-command { background: $surface; padding: 1; margin-bottom: 1; }
+    #confirm-buttons { height: 3; align-horizontal: right; }
+    #confirm-buttons Button { margin-left: 1; }
     """
-
     BINDINGS = [("escape", "skip", "Skip")]
 
-    def __init__(self, command: str) -> None:
+    def __init__(self, command: str, kind: str = "command") -> None:
         super().__init__()
         self.command = command
+        self.kind = kind
 
     def compose(self) -> ComposeResult:
         with Vertical(id="confirm-card"):
-            yield Static("🤖  The AI wants to run this command:", id="confirm-title")
+            yield Static(f"🛡️  Term-AI wants to run this {self.kind} "
+                         f"(flagged as risky):", id="confirm-title")
             yield Static(self.command, id="confirm-command")
             with Horizontal(id="confirm-buttons"):
                 yield Button("❌ Skip", id="skip-btn")
-                yield Button("✅ Run", id="run-btn", variant="success")
+                yield Button("✅ Allow", id="run-btn", variant="success")
 
     def on_mount(self) -> None:
         self.query_one("#run-btn", Button).focus()
@@ -580,332 +404,1079 @@ class ConfirmCommandScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+FALLBACK_MODELS = [("OpenRouter Auto-Free Router", "openrouter/free")]
+
+WELCOME = """### 🤖 Term-AI v3 — Autonomous Assistant
+
+Your chats are **saved to SQL automatically**, and I learn long-term memories
+about you across sessions — just talk to me like ChatGPT.
+
+| Key / Command | What it does |
+|---|---|
+| just type | Chat naturally — I remember you |
+| **F7** | 🤖 Agent mode — give me a goal, I do it end-to-end |
+| **F5 / F6 / F8** | 🎙 Record voice / 🔊 TTS on-off / 🛑 stop talking |
+| **Ctrl+N** | New chat (old chats: `/sessions`, `/resume <id>`) |
+| `/help` | All commands |
+| `/tools` | Everything I can DO on this machine |
+| `/memory` | What I remember about you |
+| `/remind 10m stretch` | Real reminders that pop + beep |
+| `/note`, `/todo`, `/search` | Notes, to-dos, chat history search |
+| `/doctor`, `/status` | Health check & session stats |
+"""
+
+
+# --------------------------------------------------------------------------- #
+#  Main application
+# --------------------------------------------------------------------------- #
 class AITerminalApp(App):
 
+    TITLE = "Term-AI v3 — Autonomous Assistant"
+
     BINDINGS = [
-        ("ctrl+c",  "quit",         "Quit"),
-        ("ctrl+l",  "clear",        "Clear Memory"),
-        ("ctrl+p",  "toggle_panel", "Input Panel"),
-        ("ctrl+y",  "copy_output",  "📋 Copy Reply"),
-        ("f5",      "record_voice", "🎙 Record (STT)"),
-        ("f6",      "toggle_tts",   "🔊 TTS on/off"),
-        ("f7",      "toggle_agent", "🤖 Agent Mode"),
-        ("f8",      "stop_tts",     "🛑 Stop TTS"),
+        ("ctrl+c", "quit", "Quit"),
+        ("ctrl+l", "clear", "Clear view"),
+        ("ctrl+n", "new_chat", "New chat"),
+        ("ctrl+p", "toggle_panel", "Input Panel"),
+        ("ctrl+y", "copy_output", "📋 Copy"),
+        ("ctrl+h", "show_help", "Help"),
+        ("f5", "record_voice", "🎙 Record"),
+        ("f6", "toggle_tts", "🔊 TTS"),
+        ("f7", "toggle_agent", "🤖 Agent"),
+        ("f8", "stop_tts", "🛑 Stop TTS"),
+        ("f9", "stop_agent", "⏹ Stop agent"),
     ]
 
     CSS = """
-    Screen {
-        background: $surface;
-        layout: vertical;
-    }
-
-    /* ── Chat output ────────────────────────── */
-    #output-container {
-        height: 1fr;
-        border: solid $accent;
-        padding: 1 2;
-        margin: 1 1 0 1;
-    }
-
-    /* ── Voice status bar ───────────────────── */
-    #voice-bar {
-        height: 1;
-        margin: 0 1;
-        padding: 0 1;
-        color: $text-muted;
-    }
-    .recording {
-        color: $error;
-        text-style: bold;
-    }
-    .tts-on {
-        color: $success;
-    }
-
-    /* ── Rich input panel ───────────────────── */
-    #input-panel {
-        height: auto;
-        max-height: 14;
-        margin: 0 1;
-        border: dashed $primary;
-        padding: 0 1;
-    }
-    #panel-header {
-        color: $accent;
-        text-style: bold;
-        padding: 0 1;
-    }
-    #panel-type-row {
-        height: 3;
-        margin-bottom: 0;
-    }
-    #panel-type-label {
-        width: auto;
-        padding: 1 1 0 0;
-        color: $text-muted;
-    }
-    #content-type-selector {
-        width: 40%;
-    }
-    #paste-area {
-        height: 8;
-        border: solid $surface-darken-2;
-        margin: 0;
-    }
-    #panel-hint {
-        color: $text-muted;
-        padding: 0 1 1 1;
-    }
-
-    /* ── Bottom bar ─────────────────────────── */
-    #input-area {
-        height: auto;
-        margin: 0 1 1 1;
-    }
-    #controls-row {
-        height: 3;
-        margin-bottom: 1;
-    }
-    #model-selector {
-        width: 45%;
-    }
-    #agent-toggle-label {
-        width: auto;
-        padding: 1 1 0 1;
-        color: $text-muted;
-    }
-    #agent-toggle {
-        margin-top: 1;
-    }
-    #status-label {
-        color: $text-muted;
-        padding: 1 0 0 2;
-        width: 1fr;
-    }
-    #prompt-input {
-        border: tall $primary;
-    }
-    #attachment-row {
-        height: 3;
-        margin: 0 0 1 0;
-    }
-    #add-attachment-btn {
-        width: auto;
-    }
-    #attachment-status {
-        width: 1fr;
-        padding: 1 0 0 1;
-        color: $text-muted;
-    }
+    Screen { background: $surface; layout: vertical; }
+    #output-container { height: 1fr; border: solid $accent; padding: 1 2;
+                        margin: 1 1 0 1; }
+    #voice-bar { height: 1; margin: 0 1; padding: 0 1; color: $text-muted; }
+    .recording { color: $error; text-style: bold; }
+    .tts-on { color: $success; }
+    #input-panel { height: auto; max-height: 14; margin: 0 1;
+                   border: dashed $primary; padding: 0 1; }
+    #panel-header { color: $accent; text-style: bold; padding: 0 1; }
+    #panel-type-row { height: 3; margin-bottom: 0; }
+    #panel-type-label { width: auto; padding: 1 1 0 0; color: $text-muted; }
+    #content-type-selector { width: 40%; }
+    #paste-area { height: 8; border: solid $surface-darken-2; margin: 0; }
+    #panel-hint { color: $text-muted; padding: 0 1 1 1; }
+    #input-area { height: auto; margin: 0 1 1 1; }
+    #controls-row { height: 3; margin-bottom: 1; }
+    #model-selector { width: 45%; }
+    #agent-toggle-label { width: auto; padding: 1 1 0 1; color: $text-muted; }
+    #agent-toggle { margin-top: 1; }
+    #status-label { color: $text-muted; padding: 1 0 0 2; width: 1fr; }
+    #prompt-input { border: tall $primary; }
+    #attachment-row { height: 3; margin: 0 0 1 0; }
+    #add-attachment-btn { width: auto; }
+    #attachment-status { width: 1fr; padding: 1 0 0 1; color: $text-muted; }
     """
 
     CONTENT_TYPES = [
-        ("💬 Plain text / question",   "text"),
-        ("🖼️  Image file path",         "image"),
-        ("📄  Document / long text",    "document"),
+        ("💬 Plain text / question", "text"),
+        ("🖼️  Image file path", "image"),
+        ("📄  Document / long text", "document"),
         ("🗂️  File path → read & send", "filepath"),
-        ("💻  Code snippet",            "code"),
+        ("💻  Code snippet", "code"),
     ]
 
     agent_mode: reactive[bool] = reactive(False)
     panel_open: reactive[bool] = reactive(False)
     is_recording: reactive[bool] = reactive(False)
-    is_speaking:  reactive[bool] = reactive(False)   
+    is_speaking: reactive[bool] = reactive(False)
     tts_on: reactive[bool] = reactive(False)
+
+    MAX_VISIBLE_BLOCKS = 30
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        self.chat_history: list = [
-            SystemMessage(content=(
-                "You are a powerful CLI terminal assistant. "
-                "You have access to local agent tools (shell, file R/W, web fetch). "
-                "Keep responses concise and precise. Format code in fenced blocks."
-            ))
-        ]
-        self.agent        = LocalAgent()
-        self.voice        = VoiceEngine()
-        self._models: list = FALLBACK_MODELS
-
+        # --- core services -------------------------------------------------
+        self.cfg = get_config()
+        self.db = Database()
+        api_key = os.environ.get("OPENROUTER_API_KEY", "")
+        self.llm = OpenRouterClient(api_key) if api_key else None
+        self.toolbox = ToolBox(self.db, confirm_cb=self._confirm_tool)
+        self.memory = MemoryManager(self.db, self.cfg, self.llm)
+        self.agent = AutonomousAgent(self.llm, self.toolbox, self.memory,
+                                     self.cfg) if self.llm else None
+        self.scheduler = ReminderScheduler(
+            self.db, self._on_reminder_fired,
+            poll_seconds=float(self.cfg.reminder_poll_seconds))
+        # --- conversation state --------------------------------------------
+        self.session_id: int | None = None
+        self.session_summary: str = ""
+        self.chat_history: list[dict] = []       # past turns, text-only
         self.visible_transcript: list[str] = []
+        self._models: list = list(FALLBACK_MODELS)
+        self._vision_ids: set[str] = set()
+        self._titled_session = False
+        self._started_at = datetime.now().astimezone()
+        # --- hardware -------------------------------------------------------
+        self.voice = VoiceEngine(self.cfg.tts_voice)
 
+    # =======================================================================
+    #  UI composition
+    # =======================================================================
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
-
-        yield VerticalScroll(
-            Markdown(
-                "### 🤖 AI Terminal  v2.1\n"
-                "Models loading… please wait a moment.\n\n"
-                "| Key | Action |\n"
-                "|-----|--------|\n"
-                "| `Ctrl+P` | Open / close input panel |\n"
-                "| `F5` | Hold to record voice (STT) |\n"
-                "| `F6` | Toggle TTS (speak responses) |\n"
-                "| `F7` | Toggle Agent mode |\n"
-                "| `Ctrl+L` | Clear memory |\n"
-                "| `/shell <cmd>` | Run shell command |\n"
-                "| `/read <path>` | Read a file |\n"
-                "| `/write <path> <text>` | Write to file |\n"
-                "| `/fetch <url>` | Fetch web page |",
-                id="ai-response",
-            ),
-            id="output-container",
-        )
-
-        # Voice status bar
-        yield Static(
-            "🎙 F5=Record  🔊 F6=TTS off  🤖 F7=Agent off  "
-            + ("| Whisper ✓" if WHISPER_AVAILABLE else "| Whisper ✗ (pip install faster-whisper)")
-            + ("  edge-tts ✓" if TTS_AVAILABLE else "  edge-tts ✗ (pip install edge-tts)"),
-            id="voice-bar",
-        )
-
+        yield VerticalScroll(Markdown(WELCOME, id="ai-response"),
+                             id="output-container")
+        yield Static("", id="voice-bar")
         with Vertical(id="input-panel"):
-            yield Static("📎  Rich Input Panel  (Ctrl+P to toggle)", id="panel-header")
-            yield Horizontal(
-                Static("Type:", id="panel-type-label"),
-                Select(
-                    self.CONTENT_TYPES,
-                    prompt="Content type",
-                    value="text",
-                    id="content-type-selector",
-                ),
-                id="panel-type-row",
-            )
+            yield Static("📎  Rich Input Panel  (Ctrl+P to toggle)",
+                         id="panel-header")
+            with Horizontal(id="panel-type-row"):
+                yield Static("Type:", id="panel-type-label")
+                yield Select(self.CONTENT_TYPES, prompt="Content type",
+                             value="text", id="content-type-selector")
             with Horizontal(id="attachment-row"):
                 yield Static("No file selected", id="attachment-status")
-            yield TextArea(
-                "",
-                id="paste-area",
-                language="markdown",
-                show_line_numbers=False,
-            )
-            yield Static(
-                "Click Add files / images to browse, or paste text below — injected automatically on Enter.",
-                id="panel-hint",
-            )
-
-
+            yield TextArea("", id="paste-area", show_line_numbers=False)
+            yield Static("Pick files with 📎 Attach, or paste text — injected "
+                         "automatically on Enter.", id="panel-hint")
         yield Container(
             Horizontal(
-                Select(
-                    FALLBACK_MODELS, 
-                    prompt="⏳ Loading models…",
-                    id="model-selector",
-                ),
+                Select(FALLBACK_MODELS, prompt="⏳ Loading models…",
+                       id="model-selector"),
                 Static("Agent:", id="agent-toggle-label"),
                 Switch(value=False, id="agent-toggle"),
                 Button("📎 Attach", id="add-attachment-btn", variant="primary"),
                 Static("Ready.", id="status-label"),
                 id="controls-row",
             ),
-            Input(
-                placeholder="Ask something… or /shell ls -la  /read ./file.py  /fetch https://…",
-                id="prompt-input",
-            ),
+            Input(placeholder="Ask anything…  (Agent mode F7 = I do it "
+                              "myself · /help for commands)",
+                  id="prompt-input"),
             id="input-area",
         )
-
         yield Footer()
 
     def on_mount(self) -> None:
         self.query_one("#input-panel").display = False
         self.load_models_async()
         self.preload_voice_model()
-
-        if not os.environ.get("OPENROUTER_API_KEY"):
+        self._update_voice_bar()
+        if self.llm is None:
             self.push_screen(ApiKeyScreen())
 
     @work(thread=True)
     def preload_voice_model(self) -> None:
-        if not WHISPER_AVAILABLE:
-            return
         try:
             self.voice.preload_whisper()
         except Exception:
-            pass   # Non-fatal — falls back to lazy-load on first use
+            pass
 
-    @work
+    @work(exclusive=True)
     async def load_models_async(self) -> None:
-        """Fetch the live free-model list without blocking the UI."""
         selector = self.query_one("#model-selector", Select)
-        status   = self.query_one("#status-label",   Static)
-
-        if DYNAMIC_MODELS:
-            try:
-                models = await aget_available_models()
-                self._models = models
-                # Rebuild the Select widget with real model list
-                selector.set_options(models)
-                if models:
-                    selector.value = models[0][1]
-                status.update(f"✅ {len(models)} free models loaded.")
-            except Exception as e:
-                status.update(f"⚠️  Model load failed: {e}")
-                selector.set_options(FALLBACK_MODELS)
-                selector.value = FALLBACK_MODELS[0][1]
-        else:
-            status.update("⚠️  open_router.py not found — using fallback.")
+        status = self.query_one("#status-label", Static)
+        try:
+            catalog = await aget_model_catalog()
+            self._models = [(m["label"], m["id"]) for m in catalog]
+            self._vision_ids = {m["id"] for m in catalog if m.get("vision")}
+            selector.set_options(self._models)
+            preferred = self.cfg.default_model
+            ids = [mid for _, mid in self._models]
+            selector.value = preferred if preferred in ids else \
+                (ids[0] if ids else FALLBACK_MODELS[0][1])
+            status.update(f"✅ {len(self._models)} free models loaded.")
+        except Exception as e:
+            status.update(f"⚠️  Model load failed: {e}")
             selector.set_options(FALLBACK_MODELS)
             selector.value = FALLBACK_MODELS[0][1]
+        # restore most recent session if it exists
+        last = self.db.last_session_id()
+        if last is not None:
+            self._restore_session_view(last)
+        self._start_scheduler()
 
-        # Update welcome text now that models are loaded
-        self.query_one("#ai-response", Markdown).update(
-            "### 🤖 AI Terminal  v2.1  — Ready\n\n"
-            "| Key | Action |\n"
-            "|-----|--------|\n"
-            "| `Ctrl+P` | Open / close input panel |\n"
-            "| `F5` | Press once to record voice (STT), press again to stop |\n"
-            "| `F6` | Toggle TTS (speak AI responses aloud) |\n"
-            "| `F7` | Toggle Agent mode |\n"
-            "| `Ctrl+L` | Clear memory |\n"
-            "| `/shell <cmd>` | Run shell command |\n"
-            "| `/read <path>` | Read a file |\n"
-            "| `/write <path> <text>` | Write to file |\n"
-            "| `/fetch <url>` | Fetch web page |"
+    def _start_scheduler(self) -> None:
+        if self.scheduler._task is None or self.scheduler._task.done():
+            self.scheduler.start()
+
+    # =======================================================================
+    #  Transcript helpers
+    # =======================================================================
+    def _render_transcript(self) -> None:
+        markdown = self.query_one("#ai-response", Markdown)
+        if not self.visible_transcript:
+            markdown.update(WELCOME)
+            return
+        markdown.update("\n\n---\n\n".join(self.visible_transcript))
+
+    def _append_turn(self, block: str) -> None:
+        self.visible_transcript.append(block)
+        if len(self.visible_transcript) > self.MAX_VISIBLE_BLOCKS:
+            self.visible_transcript = \
+                self.visible_transcript[-self.MAX_VISIBLE_BLOCKS:]
+        self._render_transcript()
+
+    def _update_last_turn(self, block: str) -> None:
+        if self.visible_transcript:
+            self.visible_transcript[-1] = block
+        else:
+            self.visible_transcript = [block]
+        self._render_transcript()
+
+    def _set_status(self, text: str) -> None:
+        try:
+            self.query_one("#status-label", Static).update(text)
+        except Exception:
+            pass
+
+    def _update_voice_bar(self) -> None:
+        if self.is_speaking:
+            rec_icon = "🗣️ Speaking…"
+        elif self.is_recording:
+            rec_icon = "🔴 Recording…"
+        else:
+            rec_icon = "🎙 F5=Record"
+        tts_icon = "🔊 TTS ON" if self.tts_on else "🔊 F6=TTS off"
+        agt_icon = "🤖 Agent ON" if self.agent_mode else "🤖 F7=Agent off"
+        try:
+            self.query_one("#voice-bar", Static).update(
+                f"{rec_icon}  {tts_icon}  {agt_icon}")
+        except Exception:
+            pass
+
+    # =======================================================================
+    #  Input entry point
+    # =======================================================================
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        user_prompt = event.value.strip()
+        if not user_prompt:
+            return
+        self.query_one("#prompt-input", Input).value = ""
+        await self._submit_prompt(user_prompt)
+
+    async def _submit_prompt(self, user_prompt: str) -> None:
+        if self.llm is None and not user_prompt.startswith("/"):
+            self._set_status("🔑 Add your OpenRouter API key first.")
+            self.push_screen(ApiKeyScreen())
+            return
+
+        if user_prompt.startswith("/"):
+            await self._dispatch_slash(user_prompt)
+            return
+
+        local_action = match_local_action(user_prompt)
+        if local_action and not self.agent_mode:
+            self.run_local_action(user_prompt, local_action)
+            return
+
+        prompt_text, image_paths = await self._build_prompt(user_prompt)
+
+        selector = self.query_one("#model-selector", Select)
+        selected = str(selector.value)
+        if not selected or selected == Select.BLANK:
+            self._set_status("⚠️  Select a model first!")
+            return
+
+        if self.agent_mode:
+            self._agent_worker(prompt_text, user_prompt, selected)
+        else:
+            self._chat_worker(prompt_text, user_prompt, selected, image_paths)
+
+    # =======================================================================
+    #  Normal chat (streaming, saved to SQL, memories recalled)
+    # =======================================================================
+    def _failover_candidates(self, primary: str) -> list[str]:
+        return [mid for _label, mid in self._models if mid != primary][:3]
+
+    @work(exclusive=True, group="llm")
+    async def _chat_worker(self, full_prompt: str, display_prompt: str,
+                           model_id: str, image_paths: list) -> None:
+        name = self.cfg.assistant_name
+        self._set_status(f"⏳ {model_id.split('/')[-1]} thinking…")
+        self._append_turn(f"### 💬 You:\n{display_prompt}\n\n"
+                          f"### 🤖 {name}:\n…")
+
+        # 1) persist the user message --------------------------------------
+        if self.session_id is None:
+            self.session_id = self.db.create_session(
+                model=model_id, title=title_from_message(display_prompt))
+        db_text = full_prompt + "".join(
+            f"\n[image attached: {Path(p).name}]" for p in image_paths)
+        self.db.add_message(self.session_id, "user", db_text,
+                            tokens_est=estimate_tokens(db_text))
+
+        # 2) build prompt with memories + summary ---------------------------
+        memories_block = self.memory.recall_block(full_prompt)
+        system = build_system_prompt(self.cfg, memories_block,
+                                     self.session_summary)
+        user_content: object = full_prompt
+        if image_paths:
+            parts = [text_part(full_prompt)]
+            for p in image_paths[:4]:
+                try:
+                    parts.append(image_part(p))
+                except Exception:
+                    parts.append(text_part(f"[unreadable image: {p}]"))
+            user_content = parts
+        messages = [{"role": "system", "content": system}] + \
+            self.chat_history + [{"role": "user", "content": user_content}]
+
+        # 3) stream the reply with automatic model failover -----------------
+        reply_text = ""
+        last_render = 0.0
+        stream_prefix = (f"### 💬 You:\n{display_prompt}\n\n"
+                         f"### 🤖 {name}:\n")
+        try:
+            async for piece in stream_with_failover(
+                self.llm, messages, model_id,
+                self._failover_candidates(model_id),
+                on_model_switch=lambda m: self._set_status(
+                    f"🔁 Failover → {m.split('/')[-1]}"),
+                temperature=float(self.cfg.temperature),
+                max_tokens=self.cfg.max_reply_tokens,
+            ):
+                reply_text += piece
+                now = time.monotonic()
+                if now - last_render > 0.12:      # live token streaming
+                    self._update_last_turn(stream_prefix + reply_text + " ▌")
+                    last_render = now
+            if not reply_text.strip():
+                raise LLMError("empty reply")
+        except LLMAuthError:
+            self._update_last_turn(
+                f"### 💬 You:\n{display_prompt}\n\n❌ **Invalid API key.** "
+                f"Fix it with a new one:")
+            self.push_screen(ApiKeyScreen())
+            return
+        except Exception as e:  # noqa: BLE001
+            err = f"### 💬 You:\n{display_prompt}\n\n" \
+                  f"❌ **Error:**\n```\n{e}\n```"
+            self._update_last_turn(err)
+            self.db.add_message(self.session_id, "assistant", str(e))
+            self._set_status("❌ Error.")
+            return
+
+        # 4) render + persist -----------------------------------------------
+        self._update_last_turn(f"### 💬 You:\n{display_prompt}\n\n"
+                               f"### 🤖 {name}:\n{reply_text}")
+        self.db.add_message(self.session_id, "assistant", reply_text,
+                            model=model_id,
+                            tokens_est=estimate_tokens(reply_text))
+        self.db.touch_session(self.session_id, model=model_id)
+        self.chat_history.append({"role": "user", "content": full_prompt})
+        self.chat_history.append({"role": "assistant", "content": reply_text})
+        self.sub_title = f"session #{self.session_id} · " \
+                         f"{self.db.count_messages(self.session_id)} msgs"
+        self._set_status("✅ Done — saved to SQL.")
+
+        # 5) background brains: title, memory, compaction, voice -------------
+        if self.db.get_session(self.session_id)["title"] == "New chat" and \
+                not self._titled_session:
+            self._titled_session = True
+            self._autotitle_worker(display_prompt)
+        if self.memory.should_extract(display_prompt):
+            self._extract_worker(display_prompt, reply_text)
+        self._compact_worker()
+        if self.tts_on:
+            self.speak_response(_md_to_speech(reply_text))
+
+    @work(group="meta", exclusive=False)
+    async def _autotitle_worker(self, first_message: str) -> None:
+        try:
+            title, _model = await chat_with_failover(
+                self.llm,
+                [{"role": "user", "content":
+                    TITLE_PROMPT.format(message=first_message[:500])}],
+                str(self.query_one("#model-selector", Select).value),
+                self._failover_candidates(str(
+                    self.query_one("#model-selector", Select).value)),
+                temperature=0.3, max_tokens=20)
+            title = re.sub(r"[\"'`\n]", "", title).strip()[:60]
+            if title and self.session_id:
+                self.db.set_session_title(self.session_id, title)
+                self.sub_title = f"session #{self.session_id} · {title}"
+        except Exception:
+            if self.session_id:
+                self.db.set_session_title(
+                    self.session_id, title_from_message(first_message))
+
+    @work(group="memory", exclusive=False)
+    async def _extract_worker(self, user_text: str, reply_text: str) -> None:
+        try:
+            saved = await self.memory.extract_from_exchange(user_text,
+                                                            reply_text)
+            if saved:
+                self._set_status(f"🧠 Learned {len(saved)} new memory "
+                                 f"item(s) — /memory to view")
+        except Exception:
+            pass
+
+    @work(group="compact", exclusive=False)
+    async def _compact_worker(self) -> None:
+        """ChatGPT-style context compaction — talk forever, never overflow."""
+        try:
+            total = sum(
+                estimate_tokens(m["content"] if isinstance(m["content"], str)
+                                else json.dumps(m["content"]))
+                for m in self.chat_history)
+            if total < int(self.cfg.context_token_limit) or \
+                    len(self.chat_history) < 12:
+                return
+            half = len(self.chat_history) // 2
+            old = self.chat_history[:half]
+            convo = "\n\n".join(
+                f"{m['role']}: {_clip_md(m['content'], 1200)}"
+                for m in old if isinstance(m.get("content"), str))
+            summary, _ = await chat_with_failover(
+                self.llm,
+                [{"role": "user",
+                  "content": COMPACTION_PROMPT.format(conversation=convo)}],
+                str(self.query_one("#model-selector", Select).value),
+                self._failover_candidates(str(
+                    self.query_one("#model-selector", Select).value)),
+                temperature=0.2, max_tokens=500)
+            self.session_summary = (self.session_summary + "\n" +
+                                    summary).strip()
+            if self.session_id:
+                self.db.set_session_summary(self.session_id,
+                                            self.session_summary)
+            self.chat_history = self.chat_history[half:]
+            self._set_status("🧹 Compacted older messages into summary — "
+                             "you can keep chatting forever.")
+        except Exception:
+            pass
+
+    # =======================================================================
+    #  Autonomous agent mode
+    # =======================================================================
+    @work(exclusive=True, group="agent")
+    async def _agent_worker(self, goal: str, display_prompt: str,
+                            model_id: str) -> None:
+        name = self.cfg.assistant_name
+        if self.agent is None:
+            self._append_turn("❌ Agent unavailable (no API key).")
+            return
+        self.agent.cancel.clear()
+        if self.session_id is None:
+            self.session_id = self.db.create_session(
+                model=model_id,
+                title=title_from_message(display_prompt))
+        self.db.add_message(self.session_id, "user",
+                            f"[AGENT] {display_prompt}")
+        self._append_turn(f"### 💬 You:\n{display_prompt}\n\n"
+                          f"### 🤖 {name} — autonomous run:\n")
+        prefix = self.visible_transcript[-1]
+        parts: list[str] = []
+        step_no = 0
+
+        def render(extra: str = "") -> None:
+            body = prefix + "\n".join(parts) + extra
+            self._update_last_turn(body)
+
+        try:
+            async for ev in self.agent.run(goal, self.chat_history, model_id,
+                                           self._failover_candidates(model_id)):
+                etype = ev["type"]
+                if etype == "step":
+                    step_no = ev["step"]
+                    parts.append(
+                        f"\n\n**— Step {ev['step']}/{ev['max']} —**")
+                    self._set_status(f"🤖 Step {ev['step']}/{ev['max']}…")
+                elif etype == "thought":
+                    if ev.get("text"):
+                        parts.append(f"\n🧠 *{_clip_md(ev['text'], 200)}*")
+                elif etype == "tool":
+                    args_s = ", ".join(
+                        f"{k}={_clip_md(json.dumps(v), 80)}"
+                        for k, v in list(ev["args"].items())[:3])
+                    parts.append(f"\n⚙️  `{ev['name']}({args_s})`")
+                elif etype == "result":
+                    mark = "✅" if ev["ok"] else "⚠️"
+                    parts.append(
+                        f"\n{mark} {_clip_md(ev['preview'], 400)}")
+                elif etype == "note":
+                    parts.append(f"\nℹ️ *{ev['text']}*")
+                elif etype == "final":
+                    parts.append(f"\n\n---\n\n{ev['text']}")
+                    render()
+                    final_text = str(ev["text"])
+                    self.db.add_message(
+                        self.session_id, "assistant",
+                        f"[AGENT result after {ev.get('steps', step_no)} "
+                        f"step(s)]\n{final_text}", model=model_id)
+                    self.db.touch_session(self.session_id, model=model_id)
+                    self.chat_history.append(
+                        {"role": "user", "content": f"[AGENT] {goal}"})
+                    self.chat_history.append(
+                        {"role": "assistant", "content": final_text})
+                    self._set_status(
+                        f"🏁 Agent finished in {ev.get('steps', step_no)} "
+                        f"step(s) — saved to SQL.")
+                    if self.tts_on:
+                        self.speak_response(_md_to_speech(final_text))
+                    return
+                render()
+        except Exception as e:  # noqa: BLE001
+            parts.append(f"\n\n❌ Agent crashed: {e}")
+        render(" done.")
+        self._set_status("❌ Agent stopped.")
+
+    async def _confirm_tool(self, kind: str, detail: str) -> bool:
+        """Gate for risky tool executions (from agent or manual commands)."""
+        if kind.startswith("shell") and not self.cfg.agent_confirm_dangerous:
+            return True
+        try:
+            return bool(await self.push_screen_wait(
+                ConfirmCommandScreen(detail, kind)))
+        except Exception:
+            return False
+
+    # =======================================================================
+    #  Reminders
+    # =======================================================================
+    async def _on_reminder_fired(self, reminder: dict) -> None:
+        when = reminder.get("remind_at", "")
+        missed = False
+        try:
+            missed = datetime.fromisoformat(when) < \
+                (datetime.now().astimezone() - __import__("datetime")
+                 .timedelta(minutes=1))
+        except Exception:
+            pass
+        tag = " (missed while Term-AI was closed)" if missed else ""
+        self._append_turn(
+            f"### ⏰ Reminder{tag}\n\n**{reminder['message']}**\n\n"
+            f"*set for {when}* — type `/reminders` to see pending ones.")
+        send_desktop_notification(f"⏰ {self.cfg.assistant_name} reminder",
+                                  reminder["message"])
+        if self.tts_on:
+            self.speak_response(f"Reminder! {reminder['message']}")
+
+    # =======================================================================
+    #  Slash commands
+    # =======================================================================
+    async def _dispatch_slash(self, text: str) -> None:
+        parts = text.split(maxsplit=2)
+        verb = parts[0].lower()
+        rest = parts[1] if len(parts) > 1 else ""
+        rest2 = parts[2] if len(parts) > 2 else ""
+        handler = {
+            "/help": lambda: self._cmd_help(),
+            "/tools": lambda: self._cmd_tools(),
+            "/new": lambda: self.action_new_chat(),
+            "/clear": lambda: self.action_clear(),
+            "/sessions": lambda: self._cmd_sessions(),
+            "/resume": lambda: self._cmd_resume(rest),
+            "/search": lambda: self._cmd_search(rest),
+            "/memory": lambda: self._cmd_memory(),
+            "/remember": lambda: self._cmd_remember(text),
+            "/forget": lambda: self._cmd_forget(rest),
+            "/remind": lambda: self._cmd_remind(text),
+            "/reminders": lambda: self._cmd_reminders(),
+            "/note": lambda: self._cmd_note(text),
+            "/notes": lambda: self._cmd_notes(rest),
+            "/todo": lambda: self._cmd_todo(text),
+            "/todos": lambda: self._cmd_todos(),
+            "/done": lambda: self._cmd_done(rest),
+            "/export": lambda: self._cmd_export(rest or "md"),
+            "/status": lambda: self._cmd_status(),
+            "/doctor": lambda: self._cmd_doctor(),
+            "/config": lambda: self._cmd_config(),
+            "/models": lambda: self.load_models_async(),
+            "/model": lambda: self._cmd_model(rest),
+            "/name": lambda: self._cmd_name(rest),
+            "/shell": lambda: self._cmd_manual_tool(text),
+            "/read": lambda: self._cmd_manual_tool(text),
+            "/write": lambda: self._cmd_manual_tool(text),
+            "/fetch": lambda: self._cmd_manual_tool(text),
+        }.get(verb)
+        if handler is None:
+            self._append_turn(
+                f"❓ Unknown command `{verb}` — type `/help` to see everything "
+                f"I can do.")
+            return
+        result = handler()
+        if asyncio.iscoroutine(result):
+            await result
+
+    def _cmd_help(self) -> None:
+        self._append_turn(
+            "### 📖 Term-AI command reference\n\n"
+            "**Chats (all stored in SQL)**\n"
+            "| Command | Action |\n|---|---|\n"
+            "| `/new` or Ctrl+N | Start a fresh chat |\n"
+            "| `/sessions` | List every past chat |\n"
+            "| `/resume <id>` | Continue an old chat |\n"
+            "| `/search <text>` | Search ALL your chat history |\n"
+            "| `/export md\\|json` | Export current chat to a file |\n"
+            "| `/clear` or Ctrl+L | Clear the screen (history stays saved) |\n\n"
+            "**Memory — I learn you like ChatGPT**\n"
+            "| `/memory` | Everything I remember about you |\n"
+            "| `/remember <fact>` | Instantly save a memory |\n"
+            "| `/forget <id\\|all>` | Delete memories |\n\n"
+            "**Productivity**\n"
+            "| `/remind <when> <what>` | Reminder (e.g. `/remind 10m stretch`) |\n"
+            "| `/reminders` | Pending reminders |\n"
+            "| `/note <title> :: <text>` | Save a note |\n"
+            "| `/notes [query]` | Search notes |\n"
+            "| `/todo <task>` · `/todos` · `/done <id>` | To-do list |\n\n"
+            "**Power**\n"
+            "| **F7** then a goal | 🤖 Autonomous agent — I plan & execute |\n"
+            "| `/tools` | All 25+ tools I can run |\n"
+            "| `/shell <cmd>` · `/read <p>` · `/write <p> <t>` · `/fetch <url>` | "
+            "Direct tools |\n"
+            "| `/model <id>` · `/models` | Switch/refresh models |\n"
+            "| `/name <newname>` | Rename me |\n"
+            "| `/config` · `/status` · `/doctor` | Settings & health |\n"
         )
 
+    def _cmd_tools(self) -> None:
+        rows = "\n".join(
+            f"| `{t.name}` | {t.category} | {t.description} |"
+            for t in sorted(self.toolbox.tools.values(),
+                            key=lambda x: (x.category, x.name)))
+        self._append_turn(
+            f"### 🧰 My tools ({len(self.toolbox.tools)}) — used automatically "
+            f"in Agent mode (F7)\n\n| Tool | Area | What it does |\n"
+            f"|---|---|---|\n{rows}")
+
+    def action_new_chat(self) -> None:
+        self.session_id = None
+        self.session_summary = ""
+        self.chat_history = []
+        self._titled_session = False
+        self.visible_transcript = []
+        self._render_transcript()
+        self._set_status("🆕 New chat started — history is saved in SQL.")
+        self.sub_title = "new chat"
+
+    def action_clear(self) -> None:
+        self.visible_transcript = []
+        self._render_transcript()
+        self._set_status("🧹 Screen cleared (SQL history kept).")
+
+    def _cmd_sessions(self) -> None:
+        sessions = self.db.list_sessions(20)
+        if not sessions:
+            self._append_turn("No chats saved yet.")
+            return
+        rows = "\n".join(
+            f"| #{s['id']} | {s['title'][:40]} | {s['msg_count']} | "
+            f"{(s['updated_at'] or '')[:16].replace('T', ' ')} |"
+            for s in sessions)
+        self._append_turn(
+            "### 🗂️ Your saved chats\n\n| ID | Title | Msgs | Last active |\n"
+            "|---|---|---|---|\n" + rows +
+            "\n\nOpen one with `/resume <id>`.")
+
+    def _cmd_resume(self, id_text: str) -> None:
+        try:
+            sid = int(id_text)
+        except ValueError:
+            self._append_turn("Usage: `/resume <session id>` — see `/sessions`.")
+            return
+        if not self._restore_session_view(sid):
+            self._append_turn(f"❌ No session #{sid}.")
+
+    def _restore_session_view(self, sid: int) -> bool:
+        session = self.db.get_session(sid)
+        if session is None:
+            return False
+        msgs = self.db.get_messages(sid, 60)
+        self.session_id = sid
+        self.session_summary = session.get("summary") or ""
+        self._titled_session = True
+        self.chat_history = [
+            {"role": m["role"] if m["role"] in ("user", "assistant")
+             else "assistant", "content": m["content"]}
+            for m in msgs if m["role"] in ("user", "assistant")]
+        name = self.cfg.assistant_name
+        blocks = []
+        for m in msgs:
+            if m["role"] == "user":
+                blocks.append(f"### 💬 You:\n{_clip_md(m['content'], 600)}")
+            elif m["role"] == "assistant":
+                blocks.append(f"### 🤖 {name}:\n{_clip_md(m['content'], 600)}")
+        self.visible_transcript = [
+            f"*↩️ Resumed session #{sid} — “{session['title']}” "
+            f"({len(msgs)} recent messages loaded, full history in SQL)*"
+        ] + blocks[-self.MAX_VISIBLE_BLOCKS:]
+        self._render_transcript()
+        self.sub_title = f"session #{sid} · {session['title']}"
+        self._set_status(f"↩️ Resumed session #{sid}.")
+        return True
+
+    def _cmd_search(self, query: str) -> None:
+        if not query.strip():
+            self._append_turn("Usage: `/search <text>`.")
+            return
+        hits = self.db.search_messages(query.strip(), 25)
+        if not hits:
+            self._append_turn(f"No messages matching “{query}”.")
+            return
+        lines = []
+        for h in hits:
+            idx = h["content"].lower().find(query.lower())
+            start = max(0, idx - 60)
+            snippet = h["content"][start:start + 140].replace("\n", " ")
+            lines.append(
+                f"- `#{h['session_id']} · {h['session_title'][:28]}` "
+                f"**{h['role']}**: …{snippet}…")
+        self._append_turn(
+            f"### 🔎 {len(hits)} hit(s) for “{query}” across ALL chats\n\n" +
+            "\n".join(lines) + "\n\nOpen a chat: `/resume <id>`.")
+
+    def _cmd_memory(self) -> None:
+        memories = self.db.list_memories(100)
+        if not memories:
+            self._append_turn(
+                "🧠 I don't have long-term memories yet. Chat with me — I "
+                "learn your name, preferences and projects automatically. "
+                "Or tell me: `/remember I like chai over coffee`.")
+            return
+        rows = "\n".join(
+            f"| #{m['id']} | {'★' * max(1, round(m['importance'] * 5))} | "
+            f"{m['category']} | {m['content'][:80]} |"
+            for m in memories)
+        self._append_turn(
+            f"### 🧠 What I remember about you ({len(memories)})\n\n"
+            f"| ID | Importance | Type | Memory |\n|---|---|---|---|\n" + rows +
+            "\n\nRemove with `/forget <id>` or `/forget all`.")
+
+    def _cmd_remember(self, text: str) -> None:
+        parts_ = text.split(maxsplit=1)
+        fact = parts_[1] if len(parts_) > 1 else ""
+        if not fact:
+            self._append_turn("Usage: `/remember I prefer dark mode`.")
+            return
+        self._append_turn(self.memory.remember_direct(fact))
+
+    def _cmd_forget(self, id_text: str) -> None:
+        if id_text.lower() in ("all", "*"):
+            n = self.db.clear_memories()
+            self._append_turn(f"🗑️ Forgot all {n} memories.")
+            return
+        try:
+            mid = int(id_text)
+        except ValueError:
+            self._append_turn("Usage: `/forget <id>` or `/forget all`.")
+            return
+        ok = self.db.delete_memory(mid)
+        self._append_turn(f"🗑️ Memory #{mid} deleted."
+                          if ok else f"❌ No memory #{mid}.")
+
+    def _cmd_remind(self, text: str) -> None:
+        body = text[len("/remind"):].strip()
+        if not body:
+            self._append_turn(
+                "Usage: `/remind <when> <what>`\nExamples:\n"
+                "- `/remind 10m stretch`\n- `/remind 1h30m check the oven`\n"
+                "- `/remind 18:30 call mom`\n- `/remind tomorrow 9am standup`\n"
+                "- `/remind friday 5pm submit report`")
+            return
+        tokens = body.split()
+        when_dt = None
+        split_at = 0
+        for take in range(1, min(5, len(tokens) - 1) + 1):
+            candidate = " ".join(tokens[:take])
+            when_dt = parse_when(candidate)
+            if when_dt is not None:
+                split_at = take
+                break
+        message = " ".join(tokens[split_at:]).strip()
+        if when_dt is None or not message:
+            self._append_turn(
+                f"❌ Couldn't parse “{body}”. Try `/remind 10m stretch` or "
+                f"`/remind tomorrow 9am standup`.")
+            return
+        rid = self.db.add_reminder(message, when_dt)
+        self._append_turn(
+            f"⏰ Reminder #{rid} set for **"
+            f"{when_dt.strftime('%a %d %b %Y, %I:%M %p %Z')}** → "
+            f"**{message}**\n\nI'll pop a desktop notification and show it "
+            f"here.")
+
+    def _cmd_reminders(self) -> None:
+        pending = self.db.pending_reminders()
+        if not pending:
+            self._append_turn("No pending reminders. Set one: "
+                              "`/remind 30m drink water`")
+            return
+        rows = "\n".join(
+            f"| #{r['id']} | {r['remind_at'][:16].replace('T', ' ')} | "
+            f"{r['message'][:60]} |" for r in pending)
+        self._append_turn("### ⏰ Pending reminders\n\n| ID | When (UTC) | "
+                          "What |\n|---|---|---|\n" + rows)
+
+    def _cmd_note(self, text: str) -> None:
+        body = text[len("/note"):].strip()
+        if not body:
+            self._append_turn("Usage: `/note <title> :: <content>`")
+            return
+        title, _, content = body.partition("::")
+        nid = self.db.add_note(title.strip() or "Untitled", content.strip())
+        self._append_turn(f"📝 Note #{nid} saved: **{title.strip()}**")
+
+    def _cmd_notes(self, query: str) -> None:
+        notes = self.db.list_notes(query.strip() or None)
+        if not notes:
+            self._append_turn("No notes yet — `/note shopping :: milk, eggs`")
+            return
+        rows = "\n".join(
+            f"| #{n['id']} | {n['title'][:36]} | "
+            f"{(n['content'] or '')[:60]} |" for n in notes)
+        self._append_turn("### 📝 Notes\n\n| ID | Title | Content |\n"
+                          "|---|---|---|\n" + rows)
+
+    def _cmd_todo(self, text: str) -> None:
+        body = text[len("/todo"):].strip()
+        if not body:
+            self._cmd_todos()
+            return
+        priority = 2
+        m = re.match(r"^!([123])\s+(.*)$", body)
+        if m:
+            priority = int(m[1])
+            body = m[2]
+        tid = self.db.add_todo(body, priority)
+        self._append_turn(f"✅ To-do #{tid} added: **{body}** "
+                          f"(priority {priority})")
+
+    def _cmd_todos(self) -> None:
+        todos = self.db.list_todos(include_done=True)
+        if not todos:
+            self._append_turn("🎉 Nothing to do! `/todo buy milk`")
+            return
+        marks = {1: "🔴", 2: "🟡", 3: "🟢"}
+        rows = "\n".join(
+            f"| {'✅' if t['done'] else '⬜'} #{t['id']} | "
+            f"{marks.get(t['priority'], '⚪')} | {t['description'][:70]} |"
+            for t in todos)
+        self._append_turn("### ✅ To-dos\n\n| Status | Priority | Task |\n"
+                          "|---|---|---|\n" + rows +
+                          "\n\nComplete: `/done <id>`")
+
+    def _cmd_done(self, id_text: str) -> None:
+        try:
+            tid = int(id_text)
+        except ValueError:
+            self._append_turn("Usage: `/done <todo id>` — see `/todos`.")
+            return
+        ok = self.db.complete_todo(tid)
+        self._append_turn(f"🎉 To-do #{tid} done!" if ok
+                          else f"❌ No open to-do #{tid}.")
+
+    def _cmd_export(self, fmt: str) -> None:
+        if self.session_id is None:
+            self._append_turn("Nothing to export yet — send a message first.")
+            return
+        session = self.db.get_session(self.session_id)
+        msgs = self.db.get_messages(self.session_id, 2000)
+        export_dir().mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        if fmt.lower() == "json":
+            path = export_dir() / f"session-{self.session_id}-{stamp}.json"
+            path.write_text(json.dumps({
+                "session": session, "messages": msgs}, indent=2,
+                ensure_ascii=False), encoding="utf-8")
+        else:
+            path = export_dir() / f"session-{self.session_id}-{stamp}.md"
+            lines = [f"# {session['title']}",
+                     f"*Exported {datetime.now().astimezone():%c} · "
+                     f"Term-AI v3 · session #{self.session_id}*", ""]
+            for m in msgs:
+                who = "🧑 You" if m["role"] == "user" else \
+                    f"🤖 {self.cfg.assistant_name}"
+                lines += [f"## {who}  ({m['created_at'][:16]})", "",
+                          m["content"], ""]
+            path.write_text("\n".join(lines), encoding="utf-8")
+        self._append_turn(f"📦 Exported **{len(msgs)}** messages → `{path}`")
+
+    @work(group="status", exclusive=False)
+    async def _cmd_status(self) -> None:
+        stats = self.db.stats()
+        session_line = f"#{self.session_id}" if self.session_id else "none"
+        usage_line = ""
+        try:
+            info = await self.llm.validate_key()
+            if info:
+                usage_line = (f"\n- OpenRouter usage: {info['usage']} of "
+                              f"{info['limit']}")
+        except Exception:
+            usage_line = "\n- OpenRouter key: ❌ invalid"
+        self._append_turn(
+            f"### 📊 Status\n\n"
+            f"- Model: `{self.query_one('#model-selector', Select).value}`\n"
+            f"- Session: {session_line} · "
+            f"{self.db.count_messages(self.session_id) if self.session_id else 0}"
+            f" msgs · context tokens ≈ "
+            f"{sum(estimate_tokens(str(m['content'])) for m in self.chat_history)}"
+            f"{usage_line}\n"
+            f"- Memory: {stats['memories']} facts · {stats['reminders_pending']}"
+            f" pending reminders · {stats['notes']} notes · "
+            f"{stats['todos_open']} open to-dos\n"
+            f"- Database: {stats['sessions']} sessions, {stats['messages']} "
+            f"messages stored ({stats['db_size_kb']} KB) — everything "
+            f"survives restarts")
+
+    @work(group="doctor", exclusive=False)
+    async def _cmd_doctor(self) -> None:
+        checks: list[str] = []
+
+        async def check(name: str, coro):
+            try:
+                detail = await coro
+                checks.append(f"- ✅ {name}" + (f" — {detail}" if detail else ""))
+            except Exception as e:
+                checks.append(f"- ❌ {name} — {e}")
+
+        key = os.environ.get("OPENROUTER_API_KEY", "")
+        if not key:
+            checks.append("- ❌ OPENROUTER_API_KEY not set — run the app, the "
+                          "setup screen appears automatically")
+        else:
+            async def _keycheck():
+                info = await self.llm.validate_key()
+                if info is None:
+                    raise RuntimeError("could not reach OpenRouter")
+                if info.get("free_tier"):
+                    return "free tier ok"
+                return f"usage {info['usage']}"
+            await check("OpenRouter API key", _keycheck())
+
+        async def _net():
+            import httpx as _hx
+            r = await _hx.AsyncClient(timeout=10).get(
+                "https://openrouter.ai/api/v1/models")
+            r.raise_for_status()
+            return f"{len(r.json().get('data', []))} models visible"
+        await check("Network → OpenRouter", _net())
+        checks.append(f"- ✅ SQL database — {self.db.stats()['messages']} "
+                      f"messages at `{self.db.path}`")
+        checks.append("- ✅ Whisper STT " if WHISPER_AVAILABLE else
+                      "- ⚠️ Whisper STT missing (`pip install "
+                      "faster-whisper sounddevice`)")
+        checks.append("- ✅ edge-tts voice " if TTS_AVAILABLE else
+                      "- ⚠️ TTS missing (`pip install edge-tts`)")
+        import shutil as _sh
+        cb = self.toolbox._clipboard_cmd(read=True)
+        if cb:
+            checks.append(f"- ✅ Clipboard ({cb[0]})")
+        else:
+            checks.append("- ⚠️ Clipboard — install xclip / wl-clipboard "
+                          "(or use PowerShell on Windows)")
+        checks.append(f"- ✅ {len(self.toolbox.tools)} tools registered · "
+                      f"agent max steps {self.cfg.agent_max_steps}")
+        self._append_turn("### 🩺 Doctor\n\n" + "\n".join(checks))
+
+    def _cmd_config(self) -> None:
+        rows = "\n".join(f"| `{k}` | `{v}` |" for k, v in
+                         sorted(self.cfg.as_dict().items()))
+        self._append_turn(
+            f"### ⚙️ Config (`{self.cfg.path}`)\n\n| Key | Value |\n"
+            f"|---|---|\n{rows}\n\n"
+            f"Change live: `/name Jarvis`, `/model <id>`. Edit the file for "
+            f"the rest.")
+
+    def _cmd_model(self, model_id: str) -> None:
+        if not model_id:
+            self._append_turn("Usage: `/model <model id>` e.g. "
+                              "`/model meta-llama/llama-3.3-70b-instruct:free`")
+            return
+        selector = self.query_one("#model-selector", Select)
+        ids = [mid for _, mid in self._models]
+        if model_id in ids:
+            selector.value = model_id
+            self.cfg.update("default_model", model_id)
+            self._append_turn(f"🧭 Model set to `{model_id}` (saved as "
+                              f"default).")
+        else:
+            selector.value = model_id  # allow any OpenRouter id
+            self._append_turn(f"🧭 Model set to `{model_id}` (not in the free "
+                              f"list — will use it anyway).")
+
+    def _cmd_name(self, new_name: str) -> None:
+        new_name = new_name.strip()
+        if not new_name:
+            self._append_turn(f"I'm currently called **{self.cfg.assistant_name}"
+                              f"**. Rename me: `/name Jarvis`")
+            return
+        self.cfg.update("assistant_name", new_name)
+        self.title = f"Term-AI v3 — {new_name}"
+        self._append_turn(f"✨ From now on, call me **{new_name}**.")
+
+    # ---- manual tool commands (/shell /read /write /fetch) ----------------
+    @work(exclusive=False, group="tool")
+    async def _cmd_manual_tool(self, command: str) -> None:
+        if command.lower().startswith("/shell"):
+            reason = danger_reason(command[6:].strip())
+            if reason and self.cfg.agent_confirm_dangerous:
+                ok = await self._confirm_tool("shell (dangerous)",
+                                              command[6:] + f"\n⚠️ {reason}")
+                if not ok:
+                    self._append_turn("🚫 Declined.")
+                    return
+        self._set_status("⚙️ Running…")
+        result = await self.toolbox.execute_manual(command)
+        self._append_turn(f"### ⚙️ `{command.split(maxsplit=1)[0]}`\n\n{result}")
+        self._set_status("✅ Done.")
+
+    # =======================================================================
+    #  Voice + attachments + misc (carried over & polished)
+    # =======================================================================
+    async def _build_prompt(self, user_prompt: str):
+        """Returns (prompt_text, image_paths) applying the rich-input panel."""
+        if not self.panel_open:
+            return user_prompt, []
+        panel_text = self.query_one("#paste-area", TextArea).text.strip()
+        content_type = self.query_one("#content-type-selector",
+                                      Select).value or "text"
+        if not panel_text:
+            return user_prompt, []
+        if content_type == "filepath":
+            paths = [ln.strip() for ln in panel_text.splitlines() if ln.strip()]
+            results = [await self.toolbox.t_read_file(p) for p in paths]
+            return f"{user_prompt}\n\n---\n" + "\n\n---\n\n".join(results), []
+        if content_type == "image":
+            paths = [ln.strip() for ln in panel_text.splitlines() if ln.strip()]
+            return user_prompt, paths
+        if content_type == "code":
+            return f"{user_prompt}\n\n```\n{panel_text}\n```", []
+        if content_type == "document":
+            return f"{user_prompt}\n\n---\n**Document:**\n{panel_text}", []
+        return f"{user_prompt}\n\n---\n{panel_text}", []
+
     def on_button_pressed(self, event: Button.Pressed) -> None:
-        """Open the operating system's file explorer from the attachment button."""
         if event.button.id == "add-attachment-btn":
             self.choose_attachments()
 
     @work(exclusive=True)
     async def choose_attachments(self) -> None:
-        """Show the native file picker without blocking the Textual interface."""
-        status = self.query_one("#status-label", Static)
-        status.update("📂 Opening file picker…")
+        self._set_status("📂 Opening file picker…")
         try:
             paths = await asyncio.to_thread(self._show_native_file_picker)
         except Exception as exc:
-            status.update(f"❌ Could not open file picker: {exc}")
+            self._set_status(f"❌ Could not open file picker: {exc}")
             return
-
         if not paths:
-            status.update("No file selected.")
+            self._set_status("No file selected.")
             return
-
         area = self.query_one("#paste-area", TextArea)
         selector = self.query_one("#content-type-selector", Select)
         attachment_status = self.query_one("#attachment-status", Static)
         area.text = "\n".join(paths)
-
-        # Make the common image-only case effortless; files are otherwise read as text.
         image_extensions = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
-        selector.value = "image" if all(Path(path).suffix.lower() in image_extensions for path in paths) else "filepath"
-        names = ", ".join(Path(path).name for path in paths[:2])
+        selector.value = "image" if all(
+            Path(p).suffix.lower() in image_extensions for p in paths) \
+            else "filepath"
+        names = ", ".join(Path(p).name for p in paths[:2])
         extra = f" +{len(paths) - 2} more" if len(paths) > 2 else ""
         attachment_status.update(f"✅ {names}{extra}")
         self.panel_open = True
         self.query_one("#input-panel").display = True
-        status.update(f"📎 Attached {len(paths)} file(s). Add your question and press Enter.")
+        self._set_status(f"📎 Attached {len(paths)} file(s). Ask away + Enter.")
 
     @staticmethod
     def _show_native_file_picker() -> tuple[str, ...]:
-        """Use the OS file-explorer dialog (Windows/macOS/Linux desktop)."""
-        # tkinter is part of standard CPython and needs no new package.
         import tkinter as tk
         from tkinter import filedialog
-
         root = tk.Tk()
         root.withdraw()
         root.attributes("-topmost", True)
@@ -913,12 +1484,13 @@ class AITerminalApp(App):
             selected = filedialog.askopenfilenames(
                 title="Select files or images to attach",
                 filetypes=[
-                    ("Supported files", "*.png *.jpg *.jpeg *.gif *.webp *.bmp *.txt *.md *.py *.js *.json *.csv *.pdf *.docx"),
+                    ("Supported", "*.png *.jpg *.jpeg *.gif *.webp *.bmp "
+                                  "*.txt *.md *.py *.js *.json *.csv "
+                                  "*.pdf *.docx"),
                     ("Images", "*.png *.jpg *.jpeg *.gif *.webp *.bmp"),
                     ("All files", "*.*"),
-                ],
-            )
-            return tuple(str(Path(path)) for path in selected)
+                ])
+            return tuple(str(Path(p)) for p in selected)
         finally:
             root.destroy()
 
@@ -931,26 +1503,27 @@ class AITerminalApp(App):
         toggle = self.query_one("#agent-toggle", Switch)
         toggle.value = not toggle.value
 
+    def action_stop_agent(self) -> None:
+        if self.agent is not None:
+            self.agent.stop()
+        self._set_status("⏹ Agent stop requested…")
+
     def on_switch_changed(self, event: Switch.Changed) -> None:
         self.agent_mode = event.value
-        voice_bar = self.query_one("#voice-bar", Static)
         self._update_voice_bar()
-        status = self.query_one("#status-label", Static)
         if self.agent_mode:
-            status.update("🤖 Agent ON — AI can suggest tool commands")
+            self._set_status("🤖 Agent ON — give me a goal and watch me work. "
+                             "F9 stops me.")
         else:
-            status.update("Ready.")
+            self._set_status("Ready.")
 
+    # ---- voice ------------------------------------------------------------
     def action_record_voice(self) -> None:
         if not AUDIO_AVAILABLE:
-            self.query_one("#status-label", Static).update(
-                "❌ sounddevice not installed: pip install sounddevice numpy"
-            )
+            self._set_status("❌ pip install sounddevice numpy")
             return
         if self.is_speaking:
-            self.query_one("#status-label", Static).update(
-                "🔊 Wait for the AI to finish speaking before recording…"
-            )
+            self._set_status("🔊 Wait for me to finish speaking…")
             return
         if not self.is_recording:
             self._start_voice_recording()
@@ -961,280 +1534,55 @@ class AITerminalApp(App):
         if self.is_speaking:
             return
         if WHISPER_AVAILABLE and not self.voice.model_ready:
-            self.query_one("#status-label", Static).update(
-                "⏳ Voice model still loading (first run only) — try again in a few seconds…"
-            )
+            self._set_status("⏳ Voice model still loading — try again in a "
+                             "few seconds…")
             return
-        ok = self.voice.start_recording()
-        if ok:
+        if self.voice.start_recording():
             self.is_recording = True
             self._update_voice_bar()
-            self.query_one("#status-label", Static).update("🔴 Recording… press F5 again to stop")
+            self._set_status("🔴 Recording… press F5 again to stop")
 
     def _stop_voice_recording(self) -> None:
         audio = self.voice.stop_recording()
         self.is_recording = False
         self._update_voice_bar()
         if audio is None or len(audio) == 0:
-            self.query_one("#status-label", Static).update("⚠️  No audio captured.")
+            self._set_status("⚠️  No audio captured.")
             return
-        duration_s = len(audio) / self.voice.SAMPLE_RATE
-        self.query_one("#status-label", Static).update(f"⏳ Transcribing {duration_s:.1f}s of audio…")
+        duration = len(audio) / self.voice.SAMPLE_RATE
+        self._set_status(f"⏳ Transcribing {duration:.1f}s…")
         self.transcribe_audio(audio)
 
     @work
     async def transcribe_audio(self, audio) -> None:
-        status = self.query_one("#status-label", Static)
-        prompt_input = self.query_one("#prompt-input", Input)
         try:
-            text = await asyncio.wait_for(self.voice.transcribe(audio), timeout=25)
+            text = await asyncio.wait_for(self.voice.transcribe(audio),
+                                          timeout=30)
             if text:
-                prompt_input.value = text
-                status.update(f"🎙 Heard: \"{text}\" — sending…")
-                prompt_input.value = ""
+                self._set_status(f"🎙 Heard: “{text}”")
                 await self._submit_prompt(text)
             else:
-                status.update("⚠️  Transcription empty — try again.")
+                self._set_status("⚠️  Transcription empty — try again.")
         except asyncio.TimeoutError:
-            status.update("❌ Transcription timed out (> 25s) — try a shorter clip.")
+            self._set_status("❌ Transcription timed out.")
         except Exception as e:
-            status.update(f"❌ Transcription error: {e}")
+            self._set_status(f"❌ Transcription error: {e}")
+
+    def action_toggle_tts(self) -> None:
+        if not TTS_AVAILABLE:
+            self._set_status("❌ pip install edge-tts")
+            return
+        self.tts_on = self.voice.toggle_tts()
+        self._update_voice_bar()
+        self._set_status(f"🔊 TTS {'ON' if self.tts_on else 'OFF'}")
+
     def action_stop_tts(self) -> None:
         self.voice.stop_speaking()
         self.is_speaking = False
         self._update_voice_bar()
-        self.query_one("#status-label", Static).update("🛑 TTS stopped.")
+        self._set_status("🛑 TTS stopped.")
 
-
-    def action_toggle_tts(self) -> None:
-        if not TTS_AVAILABLE:
-            self.query_one("#status-label", Static).update(
-                "❌ edge-tts not installed: pip install edge-tts"
-            )
-            return
-        self.tts_on = self.voice.toggle_tts()
-        self._update_voice_bar()
-        self.query_one("#status-label", Static).update(
-            f"🔊 TTS {'ON' if self.tts_on else 'OFF'}"
-        )
-
-    def _update_voice_bar(self) -> None:
-        if self.is_speaking:
-            rec_icon = "🗣️ Speaking…"
-        elif self.is_recording:
-            rec_icon = "🔴 Recording…"
-        else:
-            rec_icon = "🎙 F5=Record"
-        tts_icon  = "🔊 TTS ON (conversational)" if self.tts_on else "🔊 F6=TTS off"
-        agt_icon  = "🤖 Agent ON"   if self.agent_mode   else "🤖 F7=Agent off"
-        self.query_one("#voice-bar", Static).update(
-            f"{rec_icon}  {tts_icon}  {agt_icon}"
-        )
-
-    def _render_transcript(self) -> None:
-        """Render the full accumulated conversation, not just the latest turn."""
-        markdown = self.query_one("#ai-response", Markdown)
-        if not self.visible_transcript:
-            markdown.update(
-                "### 🤖 AI Terminal  v2.1  — Ready\n"
-                "Send a prompt to get started."
-            )
-            return
-        markdown.update("\n\n---\n\n".join(self.visible_transcript))
-
-    def _append_turn(self, block: str) -> None:
-        """Add one turn to the visible transcript and re-render."""
-        self.visible_transcript.append(block)
-        self._render_transcript()
-
-    async def on_input_submitted(self, event: Input.Submitted) -> None:
-        user_prompt = event.value.strip()
-        if not user_prompt:
-            return
-        self.query_one("#prompt-input", Input).value = ""
-        await self._submit_prompt(user_prompt)
-    # user needing to press Enter afterward.
-    async def _submit_prompt(self, user_prompt: str) -> None:
-        model_selector = self.query_one("#model-selector", Select)
-        selected_model = model_selector.value
-        if not selected_model or selected_model == Select.BLANK:
-            self.query_one("#status-label", Static).update("⚠️  Select a model first!")
-            return
-        local_action = match_local_action(user_prompt)
-        if local_action:
-            self.run_local_action(user_prompt, local_action)
-            return
-
-        # Slash command → agent tool
-        if user_prompt.startswith("/"):
-            self.run_agent_command(user_prompt)
-            return
-
-        full_prompt = await self._build_prompt(user_prompt)
-
-        display_name = str(selected_model).split("/")[-1]
-        agent_tag    = " [Agent]" if self.agent_mode else ""
-        self.query_one("#status-label", Static).update(
-            f"⏳ {display_name}{agent_tag} thinking…"
-        )
-
-        self.run_llm_query(full_prompt, user_prompt, str(selected_model))
-    async def _build_prompt(self, user_prompt: str) -> str:
-        if not self.panel_open:
-            return user_prompt
-
-        panel_text   = self.query_one("#paste-area", TextArea).text.strip()
-        content_type = self.query_one("#content-type-selector", Select).value or "text"
-
-        if not panel_text:
-            return user_prompt
-
-        if content_type == "filepath":
-            paths = [line.strip() for line in panel_text.splitlines() if line.strip()]
-            results = [await self.agent.read_file(path) for path in paths]
-            return f"{user_prompt}\n\n---\n" + "\n\n---\n\n".join(results)
-
-        if content_type == "image":
-            paths = [Path(line.strip()).expanduser() for line in panel_text.splitlines() if line.strip()]
-            image_notes = []
-            for p in paths:
-                if p.exists():
-                    try:
-                        b64 = base64.b64encode(p.read_bytes()).decode()
-                        image_notes.append(f"[Image: `{p.name}` base64 len={len(b64)}. Analyse as requested.]")
-                    except Exception:
-                        image_notes.append(f"[Image path: `{p}` — not readable]")
-                else:
-                    image_notes.append(f"[Image path: `{p}` — not found]")
-            return f"{user_prompt}\n\n" + "\n".join(image_notes)
-
-        if content_type == "code":
-            lang = Path(panel_text.splitlines()[0]).suffix.lstrip(".") if panel_text else ""
-            return f"{user_prompt}\n\n```{lang}\n{panel_text}\n```"
-
-        if content_type == "document":
-            return f"{user_prompt}\n\n---\n**Document:**\n{panel_text}"
-
-        return f"{user_prompt}\n\n---\n{panel_text}"
-    @work(exclusive=False)
-    async def run_local_action(self, display_prompt: str, action) -> None:
-        kind, target = action
-        status = self.query_one("#status-label", Static)
-
-        if kind == "spotify":
-            status.update(f"🎵 Opening Spotify: {target}…")
-            result = await self.agent.play_on_spotify(target)
-        else:
-            status.update(f"🚀 Opening {target}…")
-            result = await self.agent.open_app(target)
-
-        self._append_turn(f"### 🗣️ You:\n{display_prompt}\n\n{result}")
-        status.update("✅ Done.")
-
-        if self.tts_on:
-            self.speak_response(result)
-
-    async def _execute_agent_command(self, command: str) -> str:
-        parts = command.split(maxsplit=2)
-        verb  = parts[0].lower()
-
-        if verb == "/shell":
-            cmd = " ".join(parts[1:]) if len(parts) > 1 else ""
-            return await self.agent.run_shell(cmd) if cmd else "❌ Usage: `/shell <command>`"
-        elif verb == "/read":
-            path = parts[1] if len(parts) > 1 else ""
-            return await self.agent.read_file(path) if path else "❌ Usage: `/read <path>`"
-        elif verb == "/write":
-            return (await self.agent.write_file(parts[1], parts[2])
-                     if len(parts) >= 3 else "❌ Usage: `/write <path> <text>`")
-        elif verb == "/fetch":
-            url = parts[1] if len(parts) > 1 else ""
-            return await self.agent.fetch_url(url) if url else "❌ Usage: `/fetch <url>`"
-        else:
-            return f"❌ Unknown: `{verb}`. Try `/shell` `/read` `/write` `/fetch`"
-
-    @work(exclusive=False)
-    async def run_agent_command(self, command: str) -> None:
-        status = self.query_one("#status-label", Static)
-        verb   = command.split(maxsplit=1)[0].lower()
-        status.update(f"⚙️  Running `{verb}`…")
-
-        result = await self._execute_agent_command(command)
-
-        self._append_turn(f"### ⚙️ Agent: `{command}`\n\n{result}")
-        status.update("✅ Done.")
-
-    @work(exclusive=False)
-    async def auto_execute_suggested_commands(self, reply_text: str) -> None:
-        matches = _AGENT_CMD_LINE_RE.findall(reply_text)
-        if not matches:
-            return
-        status = self.query_one("#status-label", Static)
-        for verb, rest in matches[:5]:
-            command_line = f"{verb.lower()} {rest}".strip()
-
-            confirmed = await self.push_screen_wait(ConfirmCommandScreen(command_line))
-            if not confirmed:
-                self._append_turn(f"### ⚙️ Skipped: `{command_line}`\n\n*(declined — not run)*")
-                continue
-
-            status.update(f"⚙️ Running `{command_line}`…")
-            result = await self._execute_agent_command(command_line)
-            self._append_turn(f"### ⚙️ Auto-executed: `{command_line}`\n\n{result}")
-        status.update("✅ Done.")
-
-    @work(exclusive=True)
-    async def run_llm_query(self, full_prompt: str, display_prompt: str, model_id: str) -> None:
-        status = self.query_one("#status-label", Static)
-
-        self._append_turn(f"### 💬 You:\n{display_prompt}\n\n*Thinking…*")
-
-        api_key = os.environ.get("OPENROUTER_API_KEY")
-        if not api_key:
-            self.visible_transcript[-1] = (
-                f"### 💬 You:\n{display_prompt}\n\n"
-                "❌ **Error:** `OPENROUTER_API_KEY` not set in `.env`."
-            )
-            self._render_transcript()
-            status.update("❌ Missing API Key.")
-            return
-
-        try:
-            llm = ChatOpenRouter(model=model_id, api_key=api_key, temperature=0.2)
-
-            content = full_prompt
-            if self.agent_mode:
-                content = (
-                    "[AGENT MODE] Suggest tool commands when helpful:\n"
-                    "  /shell <cmd>  /read <path>  /write <path> <text>  /fetch <url>\n\n"
-                ) + content
-
-            self.chat_history.append(HumanMessage(content=content))
-            response = await llm.ainvoke(self.chat_history)
-            self.chat_history.append(response)
-
-            reply_text = response.content
-            self.visible_transcript[-1] = f"### 💬 You:\n{display_prompt}\n\n{reply_text}"
-            self._render_transcript()
-            status.update("✅ Done.")
-
-            if self.agent_mode:
-                self.auto_execute_suggested_commands(reply_text)
-
-            # TTS: speak the response if enabled
-            if self.tts_on:
-                import re
-                plain = re.sub(r"[`#*_\[\]()]", "", reply_text)
-                self.speak_response(plain[:1000]) 
-
-        except Exception as e:
-            self.visible_transcript[-1] = (
-                f"### 💬 You:\n{display_prompt}\n\n❌ **Error:**\n```\n{e}\n```"
-            )
-            self._render_transcript()
-            status.update("❌ Error.")
-
-    @work(exclusive=False)
+    @work(exclusive=False, group="speak")
     async def speak_response(self, text: str) -> None:
         self.is_speaking = True
         self._update_voice_bar()
@@ -1243,50 +1591,64 @@ class AITerminalApp(App):
         finally:
             self.is_speaking = False
             self._update_voice_bar()
-            if (
-                self.tts_on
-                and AUDIO_AVAILABLE
-                and not self.is_recording
-                and WHISPER_AVAILABLE
-            ):
+            if (self.tts_on and self.cfg.tts_auto_listen and AUDIO_AVAILABLE
+                    and not self.is_recording and WHISPER_AVAILABLE):
                 self._start_voice_recording()
 
-    def action_copy_output(self) -> None:
-        status = self.query_one("#status-label", Static)
-        if not self.visible_transcript:
-            status.update("⚠️  Nothing to copy yet.")
-            return
-
-        last_turn = self.visible_transcript[-1]
-        if "\n\n" in last_turn:
-            _, _, reply = last_turn.partition("\n\n")
+    # ---- quick local actions ----------------------------------------------
+    @work(exclusive=False, group="tool")
+    async def run_local_action(self, display_prompt: str, action) -> None:
+        kind, target, service = action
+        if kind == "music":
+            self._set_status(f"🎵 Opening {service}: {target}…")
+            from .config import get_config as _gc
+            if service == "youtube":
+                import webbrowser as _wb
+                _wb.open(f"https://www.youtube.com/results?"
+                         f"search_query={quote(target)}")
+                result = f"🎵 Searching YouTube for **{target}**…"
+            else:
+                opened = webbrowser.open(f"spotify:search:{quote(target)}")
+                if not opened:
+                    webbrowser.open(
+                        f"https://open.spotify.com/search/{quote(target)}")
+                result = f"🎵 Opening Spotify for **{target}**…"
         else:
-            reply = last_turn
+            self._set_status(f"🚀 Opening {target}…")
+            result = await self.toolbox.t_open_app(target)
+        self._append_turn(f"### 🗣️ You:\n{display_prompt}\n\n{result}")
+        self._set_status("✅ Done.")
 
+    # ---- copy ---------------------------------------------------------------
+    def action_copy_output(self) -> None:
+        if not self.visible_transcript:
+            self._set_status("⚠️  Nothing to copy yet.")
+            return
+        last = self.visible_transcript[-1]
+        reply = last.partition("\n\n")[2] if "\n\n" in last else last
         self.copy_to_clipboard(reply.strip())
-        status.update("📋 Copied last reply to clipboard.")
+        self._set_status("📋 Copied last reply to clipboard.")
 
-    def action_clear(self) -> None:
-        self.chat_history = [
-            SystemMessage(content=(
-                "You are a powerful CLI terminal assistant with local agent tools. "
-                "Keep responses concise and precise."
-            ))
-        ]
-        self.visible_transcript = []
-        self.query_one("#ai-response", Markdown).update(
-            "### 🧹 Memory cleared. Ready."
-        )
-        self.query_one("#status-label", Static).update("Ready.")
-        try:
-            self.query_one("#paste-area", TextArea).load_text("")
-        except Exception:
-            pass
+    def action_show_help(self) -> None:
+        self._cmd_help()
+
+
+def _md_to_speech(text: str) -> str:
+    text = re.sub(r"```.*?```", " (code block) ", text, flags=re.DOTALL)
+    text = re.sub(r"[`#*_>|]", "", text)
+    text = re.sub(r"\[(.*?)\]\(.*?\)", r"\1", text)
+    return " ".join(text.split())[:1200]
+
+
+def _clip_md(text: str, limit: int) -> str:
+    text = str(text)
+    return text if len(text) <= limit else text[:limit] + " …"
 
 
 def main():
     app = AITerminalApp()
     app.run()
+
 
 if __name__ == "__main__":
     main()

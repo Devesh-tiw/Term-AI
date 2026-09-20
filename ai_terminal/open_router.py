@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 MODELS_ENDPOINT = "https://openrouter.ai/api/v1/models"
 
-CACHE_DIR = Path.home() / ".cache" / "ai-terminal-app"
+CACHE_DIR = Path.home() / ".cache" / "term-ai"
 CACHE_FILE = CACHE_DIR / "free_models_cache.json"
 CACHE_TTL_SECONDS = 6 * 60 * 60  # 6 hours
 
@@ -91,15 +91,40 @@ def _is_text_chat_model(model: dict) -> bool:
 
 
 def _parse_models(payload: dict) -> List[Tuple[str, str]]:
+    return [(m["label"], m["id"]) for m in _parse_catalog(payload)
+            if m.get("id")]
+
+
+def _parse_catalog(payload: dict) -> List[dict]:
+    """Rich catalog: label, id, vision flag, context length."""
     entries = payload.get("data", [])
     free_chat = [
         m for m in entries
         if _is_free(m) and _is_text_chat_model(m)
     ]
-
     free_chat.sort(key=lambda m: m.get("context_length") or 0, reverse=True)
 
-    return [(_format_label(m), m["id"]) for m in free_chat if m.get("id")]
+    out: List[dict] = []
+    for m in free_chat:
+        if not m.get("id"):
+            continue
+        name = m.get("name") or m.get("id")
+        if ":" in name and "/" not in name:
+            name = name.split(":", 1)[-1].strip()
+        ctx = m.get("context_length")
+        ctx_str = (f"{ctx // 1000}K"
+                   if isinstance(ctx, int) and ctx >= 1000 else str(ctx or "?"))
+        input_modalities = (m.get("architecture") or {}).get(
+            "input_modalities", [])
+        is_vision = "image" in input_modalities
+        tags = [ctx_str] + (["Vision"] if is_vision else [])
+        out.append({
+            "label": f"{name}  [{' · '.join(tags)}]",
+            "id": m["id"],
+            "vision": is_vision,
+            "context": ctx or 0,
+        })
+    return out
 
 
 def _read_cache() -> List[Tuple[str, str]] | None:
@@ -154,18 +179,24 @@ def get_available_models(force_refresh: bool = False) -> List[Tuple[str, str]]:
 
 
 async def aget_available_models(force_refresh: bool = False) -> List[Tuple[str, str]]:
+    catalog = await aget_model_catalog(force_refresh)
+    return [(m["label"], m["id"]) for m in catalog]
+
+
+async def aget_model_catalog(force_refresh: bool = False) -> List[dict]:
     if not force_refresh:
         cached = _read_cache()
         if cached:
-            return cached
+            return [{"label": m[0], "id": m[1], "vision": False,
+                     "context": 0} for m in cached]
 
     try:
         async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
             resp = await client.get(MODELS_ENDPOINT)
             resp.raise_for_status()
-            models = _parse_models(resp.json())
+            models = _parse_catalog(resp.json())
             if models:
-                _write_cache(models)
+                _write_cache([(m["label"], m["id"]) for m in models])
                 return models
             logger.warning("OpenRouter returned zero free text-chat models — using cache/fallback.")
     except (httpx.HTTPError, ValueError) as e:
@@ -173,10 +204,12 @@ async def aget_available_models(force_refresh: bool = False) -> List[Tuple[str, 
 
     stale = _read_cache()
     if stale:
-        return stale
+        return [{"label": m[0], "id": m[1], "vision": False,
+                 "context": 0} for m in stale]
 
     logger.warning("No cache and no live data — using emergency fallback list.")
-    return EMERGENCY_FALLBACK
+    return [{"label": EMERGENCY_FALLBACK[0][0], "id": EMERGENCY_FALLBACK[0][1],
+             "vision": False, "context": 0}]
 
 
 if __name__ == "__main__":
