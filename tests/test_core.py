@@ -384,6 +384,185 @@ async def test_scheduler_fires_callback(tmp_home):
     assert fired == ["instant!"]
 
 
+@pytest.mark.asyncio
+async def test_agent_failover_on_rate_limit(tmp_home):
+    """Your exact 429 case: primary model busy → agent must switch and finish."""
+    cfg, db, _ = tmp_home
+    from ai_terminal.agent import AutonomousAgent
+    from ai_terminal.llm import LLMError
+
+    class BusyThenGoodClient:
+        def __init__(self):
+            self.attempts = []
+            self.successes = 0
+
+        async def chat(self, messages, model, **kw):
+            self.attempts.append(model)
+            if model == "busy/model:free":
+                raise LLMError("Rate limited (429)")
+            self.successes += 1
+            if self.successes == 1:
+                return ('{"thought": "open the site", "action": '
+                        '{"tool": "list_dir", "args": {"path": "."}}}')
+            return '{"thought": "done", "final": "opened google for you"}'
+
+    client = BusyThenGoodClient()
+    box = ToolBox(db)
+    agent = AutonomousAgent(client, box, None, cfg)
+    events = []
+    async for ev in agent.run("open google", [], "busy/model:free",
+                              ["good/model:free"]):
+        events.append(ev)
+    finals = [e for e in events if e["type"] == "final"]
+    assert finals and "opened google" in finals[-1]["text"]
+    notes = [e for e in events if e["type"] == "note"]
+    assert any("switched" in n["text"].lower() for n in notes), \
+        "no model-switch note emitted"
+    assert client.attempts[0] == "busy/model:free"
+    assert "good/model:free" in client.attempts
+    # sticky model: after the switch, no more attempts on the busy model
+    assert client.attempts.count("busy/model:free") == 1
+
+
+def test_providers_registry():
+    from ai_terminal.providers import PROVIDERS, first_model_id, info
+    for p in ("openrouter", "gemini", "groq"):
+        rec = PROVIDERS[p]
+        assert rec["base_url"].startswith("https://")
+        assert rec["key_env"] and rec["keys_url"].startswith("https://")
+        assert rec["key_prefix"]
+        assert "signup_hint" in rec
+    envs = {PROVIDERS[p]["key_env"] for p in PROVIDERS}
+    assert len(envs) == 3          # each provider has its OWN key variable
+    assert info("nonsense")["label"] == "OpenRouter"   # safe fallback
+    assert first_model_id("gemini") == "gemini-2.5-flash"
+    assert first_model_id("openrouter") is None        # dynamic catalog
+
+
+def test_memory_cheap_model_follows_provider(tmp_home):
+    cfg, db, _ = tmp_home
+    cfg.provider = "gemini"
+    mgr = MemoryManager(db, cfg)
+    assert mgr._cheap_model() == "gemini-2.5-flash"
+    cfg.provider = "openrouter"
+    assert mgr._cheap_model() == "openrouter/free"
+
+
+def test_llm_client_provider_base_urls():
+    from ai_terminal.providers import info
+    from ai_terminal.llm import OpenRouterClient
+    for p in ("openrouter", "gemini", "groq"):
+        c = OpenRouterClient("k", base_url=info(p)["base_url"])
+        assert c.base_url == info(p)["base_url"]
+
+
+def test_vision_autoswitch(tmp_home):
+    """README promise: image prompts auto-switch to a vision model."""
+    cfg, db, _ = tmp_home
+    from ai_terminal.__main__ import AITerminalApp
+    app = AITerminalApp()
+    app._models = [("Text-only model", "m/text:free"),
+                   ("Vision model  [320K · Vision]", "m/vision:free")]
+    app._vision_ids = {"m/vision:free"}
+    # text prompt → keep selection
+    assert app._maybe_switch_to_vision("m/text:free", []) == "m/text:free"
+    # image + already-vision selection → keep
+    assert app._maybe_switch_to_vision("m/vision:free", ["x.png"]) == \
+        "m/vision:free"
+    # image + text-only model → SWITCH to vision
+    assert app._maybe_switch_to_vision("m/text:free", ["x.png"]) == \
+        "m/vision:free"
+    # no vision models known → keep selection gracefully
+    app._vision_ids = set()
+    assert app._maybe_switch_to_vision("m/text:free", ["x.png"]) == \
+        "m/text:free"
+
+
+def test_resolve_api_keys_env_priority(tmp_path, monkeypatch):
+    """If a key exists in ANY .env, the app starts with it. A placeholder
+    or stale value in one file can NEVER shadow a real key in another, and
+    an already-valid process env is left untouched."""
+    import os
+    from ai_terminal import __main__ as m
+
+    app_env = tmp_path / "app.env"
+    repo_env = tmp_path / "repo.env"
+    env_var = "OPENROUTER_API_KEY"
+
+    # 1) placeholder in app-dir → real key from repo file wins
+    app_env.write_text("OPENROUTER_API_KEY=sk-or-...\n")
+    repo_env.write_text("OPENROUTER_API_KEY=sk-or-v1-repokey00000000000\n")
+    monkeypatch.delenv(env_var, raising=False)
+    m.resolve_api_keys([app_env, repo_env])
+    assert os.environ[env_var] == "sk-or-v1-repokey00000000000"
+
+    # 2) valid app-dir value wins over the repo file (newest paste)
+    app_env.write_text("OPENROUTER_API_KEY=sk-or-v1-appdirkey000000000\n")
+    monkeypatch.delenv(env_var, raising=False)
+    m.resolve_api_keys([app_env, repo_env])
+    assert os.environ[env_var] == "sk-or-v1-appdirkey000000000"
+
+    # 3) an already-valid process env is never overwritten
+    monkeypatch.setenv(env_var, "sk-or-v1-processkey000000")
+    m.resolve_api_keys([app_env, repo_env])
+    assert os.environ[env_var] == "sk-or-v1-processkey000000"
+
+    # 4) empty value in app-dir → falls through to repo file
+    app_env.write_text("OPENROUTER_API_KEY=\n")
+    monkeypatch.delenv(env_var, raising=False)
+    m.resolve_api_keys([app_env, repo_env])
+    assert os.environ[env_var] == "sk-or-v1-repokey00000000000"
+
+
+def test_extract_error_message():
+    from ai_terminal.llm import extract_error_message
+    assert extract_error_message(
+        '{"error": {"message": "Key not found - create a new one"}}') == \
+        "Key not found - create a new one"
+    assert extract_error_message("plain text error") == "plain text error"
+    assert extract_error_message("") == "no details given by provider"
+
+
+def test_sanitize_key_quotes_bug():
+    """THE 'correct key says invalid' bug: keys pasted with quotes/spaces."""
+    from ai_terminal.__main__ import _sanitize_key
+    assert _sanitize_key('"sk-or-v1-realkey"') == "sk-or-v1-realkey"
+    assert _sanitize_key("'sk-or-v1-realkey'") == "sk-or-v1-realkey"
+    assert _sanitize_key("  sk-or-v1-realkey  ") == "sk-or-v1-realkey"
+    assert _sanitize_key('"sk-or-v1-realkey"\n') == "sk-or-v1-realkey"
+    assert _sanitize_key("sk-or-v1-realkey\u200b") == "sk-or-v1-realkey"
+    assert _sanitize_key("sk-or-v1-realkey") == "sk-or-v1-realkey"
+
+
+def test_db_delete_history_and_clears(tmp_home):
+    cfg, db, _ = tmp_home
+    s1 = db.create_session("a"); s2 = db.create_session("b")
+    db.add_message(s1, "user", "hi")
+    db.add_message(s2, "user", "yo")
+    db.add_memory("mem", "fact", 0.9)
+    db.add_note("n", "c"); db.add_todo("t"); db.add_reminder(
+        "r", datetime.now().astimezone() + timedelta(hours=1))
+    removed = db.delete_all_history()
+    assert removed == 2
+    assert db.list_sessions() == [] and db.stats()["messages"] == 0
+    assert len(db.list_memories()) == 1          # untouched
+    assert db.clear_notes() == 1
+    assert db.clear_todos() == 1
+    assert db.clear_reminders() == 1
+    assert db.stats()["notes"] == 0
+
+
+def test_placeholder_and_masking():
+    from ai_terminal.__main__ import _is_placeholder_key, _mask_key
+    assert _is_placeholder_key("your_api_key_here")
+    assert _is_placeholder_key("sk-or-...")
+    assert _is_placeholder_key("")
+    assert _is_placeholder_key('"your_api_key_here"')
+    assert not _is_placeholder_key("sk-or-v1-abc123realkey")
+    assert _mask_key("") == "(no key)"
+    assert _mask_key("sk-or-v1-abcdefghijklmn") == "sk-or-v1-…klmn"
+
+
 def test_send_desktop_notification_no_crash():
     # must never raise, even where notify-send is missing
     assert isinstance(send_desktop_notification("t", "b"), bool)

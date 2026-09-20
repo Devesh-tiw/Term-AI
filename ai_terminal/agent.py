@@ -24,6 +24,7 @@ import re
 from dataclasses import dataclass, field
 from typing import AsyncIterator, TYPE_CHECKING
 
+from .llm import LLMAuthError, chat_with_failover
 from .persona import build_agent_system_prompt
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -95,6 +96,7 @@ class AutonomousAgent:
 
         parse_failures = 0
         steps: list[AgentStep] = []
+        current_model = model_id   # sticky: once a model works, keep using it
 
         for step_no in range(1, max_steps + 1):
             if self.cancel.is_set():
@@ -104,15 +106,54 @@ class AutonomousAgent:
 
             yield {"type": "step", "step": step_no, "max": max_steps}
 
-            # Ask the model for the next action ---------------------------
+            # Ask the model for the next action ----------------------------
+            # Failover across free models + one patient retry, because free
+            # models get rate-limited (429) constantly.
             try:
-                raw = await self.client.chat(
-                    convo, model_id, temperature=0.2, timeout=75)
-            except Exception as e:  # noqa: BLE001
+                raw, used_model = await chat_with_failover(
+                    self.client, convo, current_model, fallback_models,
+                    temperature=0.2, timeout=75)
+                if used_model != current_model:
+                    yield {"type": "note",
+                           "text": f"🔁 {current_model.split('/')[-1]} was "
+                                   f"unavailable (rate-limited) — switched to "
+                                   f"{used_model.split('/')[-1]}"}
+                    current_model = used_model
+            except LLMAuthError:
                 yield {"type": "final",
-                       "text": f"❌ Model call failed at step {step_no}: {e}",
+                       "text": "🔑 **Your API key was rejected by OpenRouter.**\n\n"
+                               "Paste the correct key — the setup window opens "
+                               "automatically (or press the error's "
+                               "instructions). The agent works instantly once "
+                               "the key is valid. No key working? Switch to another "
+                               "free provider: /provider gemini or /provider "
+                               "groq.",
                        "steps": step_no - 1}
                 return
+            except Exception as e:  # noqa: BLE001 — every model busy → wait & retry
+                yield {"type": "note",
+                       "text": f"⏳ All models busy right now "
+                               f"({_clip(str(e), 110)}) — waiting 8 s and "
+                               f"retrying (free models recover quickly)…"}
+                await asyncio.sleep(8)
+                try:
+                    raw, used_model = await chat_with_failover(
+                        self.client, convo, current_model, fallback_models,
+                        temperature=0.2, timeout=75)
+                    if used_model != current_model:
+                        yield {"type": "note",
+                               "text": f"🔁 Switched to "
+                                       f"{used_model.split('/')[-1]}"}
+                        current_model = used_model
+                except Exception as e2:  # noqa: BLE001
+                    yield {"type": "final",
+                           "text": f"❌ Model call failed at step {step_no} "
+                                   f"(after failover + retry): {e2}\n\n"
+                                   f"Free models get crowded — try again in a "
+                                   f"minute, or pick a different model in the "
+                                   f"dropdown.",
+                           "steps": step_no - 1}
+                    return
 
             parsed = _extract_action(raw)
             if parsed is None:
@@ -177,8 +218,9 @@ class AutonomousAgent:
             convo.append({"role": "user", "content":
                 "You are out of steps. Give your FINAL answer now summarising "
                 "what was completed and what remains."})
-            raw = await self.client.chat(convo, model_id, temperature=0.2,
-                                         timeout=60)
+            raw, _used = await chat_with_failover(
+                self.client, convo, current_model, fallback_models,
+                temperature=0.2, timeout=60)
             parsed = _extract_action(raw)
             final_text = (parsed or {}).get("final") or _strip_protocol(raw)
         except Exception as e:  # noqa: BLE001

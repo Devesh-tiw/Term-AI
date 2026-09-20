@@ -13,7 +13,7 @@ notes, to-dos, web search, voice in & out — all in one installable CLI.**
 ![Textual](https://img.shields.io/badge/UI-Textual-7B42BC)
 ![SQLite](https://img.shields.io/badge/Memory-SQLite-003B57?logo=sqlite&logoColor=white)
 ![OpenRouter](https://img.shields.io/badge/Models-OpenRouter-6467F2)
-![Tests](https://img.shields.io/badge/Tests-26%20passing-2EA043)
+![Tests](https://img.shields.io/badge/Tests-39%20passing-2EA043)
 
 [Demo](#demo) · [What's new in v3](#whats-new-in-v3) · [Features](#features) · [Install](#installation) · [Agent mode](#-agent-mode) · [Commands](#-every-command) · [Architecture](#architecture)
 
@@ -149,9 +149,13 @@ Repeating reminders supported.
 have a key for another one, Term-AI **automatically switches and answers** —
 you'll see `🔁 auto-switched to Google Gemini (free)` above the reply.
 
-**Paste-with-quotes bug — fixed:** keys pasted like `"sk-or-…"` (with quotes)
-or with stray spaces are cleaned automatically before saving; the setup screen
-verifies every key against the provider live before accepting it.
+**Key handling that respects you:** if a key already exists in any `.env`,
+Term-AI starts silently with it — **it never asks for a key again** (status
+bar shows the loaded key; `/key` to change, `/keytest` to diagnose). Keys
+pasted with quotes (`"sk-or-…"`) or stray spaces are cleaned automatically,
+the setup screen verifies every key live before accepting it, and error
+messages show **the provider's own 401 reason** (e.g. "Key not found",
+"account unverified") instead of a generic "invalid".
 
 ### 🗑️ Your data, your call
 
@@ -234,6 +238,7 @@ it asks about anything risky — it listens.
 | `/memory` · `/remember <fact>` · `/forget <id\|all>` | Long-term memory |
 | `/remind <when> <what>` · `/reminders` | Reminders |
 | `/note <title> :: <text>` · `/notes [q]` | Notes |
+| `/delete history` · `/delete session <id>` · `/delete all` | Delete SQL history (confirmed) |
 | `/todo <task>` · `/todos` · `/done <id>` | To-dos |
 | `/tools` | The full tool registry |
 | `/shell <cmd>` · `/read <p>` · `/write <p> <t>` · `/fetch <url>` | Direct tools |
@@ -241,7 +246,7 @@ it asks about anything risky — it listens.
 | `/name <name>` · `/config` · `/status` · `/doctor` | Assistant settings & health |
 
 **Keys:** `F5` record · `F6` TTS · `F7` agent · `F8` stop TTS · `F9` stop agent
-· `Ctrl+N` new chat · `Ctrl+P` input panel · `Ctrl+Y` copy · `Ctrl+L` clear view
+· `Ctrl+N` new chat · `Ctrl+P` input panel · `Ctrl+Y` copy · `Ctrl+L` clear view · `Ctrl+H` help
 
 ---
 
@@ -263,8 +268,14 @@ ai_terminal/
 ├── llm.py          # native OpenRouter client: SSE streaming, key validation,
 │                   #   vision data-URIs, automatic model failover
 ├── open_router.py  # live free-model discovery (catalog + 6h cache)
-└── persona.py      # system prompts: chat persona, agent protocol,
-                    #   memory extraction, compaction, titling
+├── persona.py      # system prompts: chat persona, agent protocol,
+│                   #   memory extraction, compaction, titling
+└── providers.py    # the 3 FREE providers (OpenRouter/Gemini/Groq):
+                    #   base URLs, key env-vars, model lists
+tests/
+├── conftest.py             # singleton reset between tests
+├── test_core.py            # 35 unit tests
+└── test_app_integration.py # 4 full-app tests (headless TUI)
 ```
 
 v3 replaced the LangChain binding with a lean native OpenRouter client —
@@ -292,10 +303,13 @@ pip install -e ".[dev]"
 pytest tests/ -v
 ```
 
-26 tests: DB CRUD & search, memory scoring/dedup/triggers, reminder parsing,
-dangerous-command detection, agent protocol parsing, LLM failover, scheduler,
-plus a full **headless app integration test** that drives the real TUI through
-chat, agent runs, and slash commands against a mock OpenRouter server.
+39 tests: DB CRUD, search & deletion, memory scoring/dedup/triggers, reminder
+parsing, dangerous-command detection, agent protocol parsing, agent model
+failover (429 → switch → sticky), LLM streaming failover, key sanitizing
+(the pasted-quotes bug), provider registry, vision auto-switch, scheduler,
+plus full **headless app integration tests** that drive the real TUI through
+chat, agent runs, key hot-swap, cross-provider rescue, and `/delete` flows
+against a mock provider server.
 
 ---
 

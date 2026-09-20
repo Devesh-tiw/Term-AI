@@ -239,3 +239,298 @@ async def test_full_app_flow(tmp_path, mock_server, monkeypatch):
         await pilot.press("enter")
         await pilot.pause(0.3)
         assert any("Devesh" in b for b in app.visible_transcript)
+
+# --------------------------------------------------------------------------- #
+#  Regression: invalid key → error shown → set_api_key hot-swap → works
+# --------------------------------------------------------------------------- #
+class AuthHandler(BaseHTTPRequestHandler):
+    """401s every chat call unless the key is exactly 'sk-or-good'."""
+
+    GOOD = "sk-or-good"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, payload):
+        raw = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if self.path.startswith("/api/v1/models"):
+            self._send(200, MODELS_PAYLOAD)
+        elif self.path.startswith("/api/v1/key"):
+            auth = self.headers.get("Authorization", "")
+            if self.GOOD not in auth:
+                self._send(401, {"error": {"message": "Invalid key"}})
+            else:
+                self._send(200, {"data": {"label": "ok", "usage": 0.0,
+                                          "limit": None,
+                                          "is_free_tier": True}})
+        else:
+            self._send(404, {"error": "nf"})
+
+    def do_POST(self):
+        if self.path.startswith("/api/v1/chat/completions"):
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            auth = self.headers.get("Authorization", "")
+            if auth != f"Bearer {self.GOOD}":
+                self._send(401, {"error": {"message": "Invalid key"}})
+                return
+            content = "Key hot-swap works! 🎉"
+            if body.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for chunk in [content[:5], content[5:]]:
+                    piece = {"id": "c", "choices": [
+                        {"delta": {"content": chunk}}]}
+                    self.wfile.write(f"data: {json.dumps(piece)}\n\n".encode())
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            else:
+                self._send(200, {"id": "c", "choices": [
+                    {"message": {"role": "assistant", "content": content}}]})
+        else:
+            self._send(404, {"error": "nf"})
+
+
+@pytest.mark.asyncio
+async def test_invalid_key_then_hotswap_works(tmp_path, monkeypatch):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), AuthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    home = tmp_path / "taihome"
+    home.mkdir()
+    monkeypatch.setenv("TERM_AI_HOME", str(home))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-bad")
+    import ai_terminal.llm as llm_mod
+    import ai_terminal.open_router as or_mod
+    monkeypatch.setattr(llm_mod, "BASE_URL", base + "/api/v1")
+    monkeypatch.setattr(or_mod, "MODELS_ENDPOINT", base + "/api/v1/models")
+    monkeypatch.setattr(or_mod, "CACHE_FILE", tmp_path / "mc.json")
+    monkeypatch.setattr(or_mod, "CACHE_DIR", tmp_path)
+
+    from ai_terminal.__main__ import AITerminalApp
+    from textual.widgets import Input
+
+    app = AITerminalApp()
+    try:
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            for _ in range(20):
+                await pilot.pause(0.05)
+                if len(app._models) >= 2:
+                    break
+            inp = app.query_one("#prompt-input", Input)
+            inp.focus()
+            # 1) message with the BAD key → clear error, no crash
+            inp.value = "hello"
+            await pilot.press("enter")
+            for _ in range(80):
+                await pilot.pause(0.05)
+                transcript = "\n".join(app.visible_transcript)
+                if "rejected the" in transcript and "401" in transcript:
+                    break
+            assert "rejected the" in "\n".join(app.visible_transcript)
+            assert "401" in "\n".join(app.visible_transcript)
+            assert "Invalid key" in "\n".join(app.visible_transcript), \
+                "provider's own 401 reason must be surfaced"
+            assert app.llm is not None and app.llm.api_key == "sk-or-bad"
+            # 2) hot-swap exactly like the fixed ApiKeyScreen does
+            app.set_api_key("sk-or-good")
+            assert app.llm.api_key == "sk-or-good"
+            assert app.memory.client is app.llm
+            assert app.agent is not None
+            # close the setup screen the way the real screen does after
+            # successful validation
+            if len(app.screen_stack) > 1:
+                app.pop_screen()
+            await pilot.pause(0.2)
+            # 3) same session, next message just works — no restart
+            inp = app.query_one("#prompt-input", Input)
+            inp.focus()
+            inp.value = "hi again"
+            await pilot.press("enter")
+            for _ in range(100):
+                await pilot.pause(0.05)
+                if app.chat_history and "hot-swap works" in \
+                        app.chat_history[-1]["content"]:
+                    break
+            assert app.chat_history, "no reply after hot-swap"
+            assert "hot-swap works" in app.chat_history[-1]["content"]
+            assert app.session_id is not None
+            last = app.db.get_messages(app.session_id)[-1]
+            assert last["role"] == "assistant"
+    finally:
+        server.shutdown()
+
+# --------------------------------------------------------------------------- #
+#  FREE-first: exhausted provider → auto-rescue via another free provider
+# --------------------------------------------------------------------------- #
+class RescueHandler(BaseHTTPRequestHandler):
+    """OpenRouter key → 429 on chat; Gemini key → success."""
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, payload):
+        raw = json.dumps(payload).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if self.path.startswith("/api/v1/models"):
+            self._send(200, MODELS_PAYLOAD)
+        elif self.path.startswith("/api/v1/key"):
+            self._send(200, {"data": {"label": "t", "usage": 0,
+                                      "limit": None, "is_free_tier": True}})
+        else:
+            self._send(404, {"error": "nf"})
+
+    def do_POST(self):
+        if self.path.startswith("/api/v1/chat/completions"):
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length) or b"{}")
+            auth = self.headers.get("Authorization", "")
+            if "sk-or-" in auth:          # OpenRouter key → exhausted
+                self._send(429, {"error": {"message": "Rate limited"}})
+                return
+            content = "Rescued by the free backup provider!"
+            if body.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for chunk in [content[:7], content[7:]]:
+                    piece = {"id": "c", "choices": [
+                        {"delta": {"content": chunk}}]}
+                    self.wfile.write(f"data: {json.dumps(piece)}\n\n".encode())
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            else:
+                self._send(200, {"id": "c", "choices": [
+                    {"message": {"role": "assistant", "content": content}}]})
+        else:
+            self._send(404, {"error": "nf"})
+
+
+@pytest.mark.asyncio
+async def test_exhausted_provider_auto_rescues(tmp_path, monkeypatch):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RescueHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    home = tmp_path / "taihome"
+    home.mkdir()
+    monkeypatch.setenv("TERM_AI_HOME", str(home))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-free")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-free")
+    import ai_terminal.llm as llm_mod
+    import ai_terminal.open_router as or_mod
+    import ai_terminal.providers as prov_mod
+    monkeypatch.setattr(llm_mod, "BASE_URL", base + "/api/v1")
+    monkeypatch.setattr(or_mod, "MODELS_ENDPOINT", base + "/api/v1/models")
+    monkeypatch.setattr(or_mod, "CACHE_FILE", tmp_path / "mc.json")
+    monkeypatch.setattr(or_mod, "CACHE_DIR", tmp_path)
+    monkeypatch.setitem(prov_mod.PROVIDERS["gemini"], "base_url",
+                        base + "/api/v1")
+
+    from ai_terminal.__main__ import AITerminalApp
+    from textual.widgets import Input
+
+    app = AITerminalApp()
+    try:
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            for _ in range(20):
+                await pilot.pause(0.05)
+                if len(app._models) >= 2:
+                    break
+            inp = app.query_one("#prompt-input", Input)
+            inp.focus()
+            inp.value = "hello there"
+            await pilot.press("enter")
+            for _ in range(150):
+                await pilot.pause(0.05)
+                if app.chat_history and "Rescued by" in \
+                        app.chat_history[-1]["content"]:
+                    break
+            assert app.chat_history and "Rescued by" in \
+                app.chat_history[-1]["content"]
+            assert app.provider == "gemini"     # sticky switch persisted
+            assert app.cfg.provider == "gemini"
+            transcript = "\n".join(app.visible_transcript)
+            assert "auto-switched" in transcript
+    finally:
+        server.shutdown()
+
+
+# --------------------------------------------------------------------------- #
+#  /delete history through the real app (with confirmation modal)
+# --------------------------------------------------------------------------- #
+@pytest.mark.asyncio
+async def test_delete_history_with_confirmation(tmp_path, mock_server,
+                                                monkeypatch):
+    home = tmp_path / "taihome"
+    home.mkdir()
+    monkeypatch.setenv("TERM_AI_HOME", str(home))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-fake")
+    import ai_terminal.llm as llm_mod
+    import ai_terminal.open_router as or_mod
+    monkeypatch.setattr(llm_mod, "BASE_URL", mock_server + "/api/v1")
+    monkeypatch.setattr(or_mod, "MODELS_ENDPOINT",
+                        mock_server + "/api/v1/models")
+    monkeypatch.setattr(or_mod, "CACHE_FILE", tmp_path / "mc.json")
+    monkeypatch.setattr(or_mod, "CACHE_DIR", tmp_path)
+
+    from ai_terminal.__main__ import AITerminalApp, ConfirmCommandScreen
+    from textual.widgets import Input
+
+    app = AITerminalApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        for _ in range(20):
+            await pilot.pause(0.05)
+            if len(app._models) >= 2:
+                break
+        inp = app.query_one("#prompt-input", Input)
+        inp.focus()
+        inp.value = "create one message of history"
+        await pilot.press("enter")
+        for _ in range(80):
+            await pilot.pause(0.05)
+            if app.chat_history:
+                break
+        assert app.session_id is not None
+        assert app.db.stats()["sessions"] >= 1
+
+        # cancel first — nothing may be deleted
+        inp.value = "/delete history"
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        screens = [s for s in app.screen_stack
+                   if isinstance(s, ConfirmCommandScreen)]
+        assert screens, "confirmation modal did not appear"
+        await pilot.click("#skip-btn")
+        await pilot.pause(0.3)
+        assert app.db.stats()["sessions"] >= 1, "deleted without consent!"
+
+        # now confirm for real
+        inp.value = "/delete history"
+        await pilot.press("enter")
+        await pilot.pause(0.3)
+        await pilot.click("#run-btn")
+        await pilot.pause(0.3)
+        assert app.db.stats()["sessions"] == 0
+        assert app.db.stats()["messages"] == 0
+        assert app.session_id is None and not app.chat_history
+        assert any("Deleted all chat history" in b
+                   for b in app.visible_transcript)

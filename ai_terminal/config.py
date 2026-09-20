@@ -29,6 +29,8 @@ def export_dir() -> Path:
     return app_dir() / "exports"
 
 DEFAULTS: dict[str, Any] = {
+    # Provider: openrouter | gemini | groq (see providers.py)
+    "provider": "openrouter",
     # Persona
     "assistant_name": "Term-AI",
     "user_name": None,                # auto-learned from chat when None

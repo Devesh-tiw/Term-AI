@@ -136,7 +136,13 @@ class MemoryManager:
 
     def _cheap_model(self) -> str:
         model = self.cfg.default_model
-        return model or "openrouter/free"
+        if model:
+            return model
+        try:
+            from .providers import first_model_id
+            return first_model_id(getattr(self.cfg, "provider", "openrouter"))                 or "openrouter/free"
+        except Exception:  # noqa: BLE001
+            return "openrouter/free"
 
     # ------------------------------------------------------------------ direct
     def remember_direct(self, text: str) -> str:

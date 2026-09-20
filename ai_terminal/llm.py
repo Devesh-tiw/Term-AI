@@ -21,6 +21,23 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
+
+def extract_error_message(text: str) -> str:
+    """Human-readable message from a raw error body (JSON or plain)."""
+    text = (text or "").strip()
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            msg = (data.get("error") or {})
+            if isinstance(msg, dict) and msg.get("message"):
+                return str(msg["message"])[:220]
+            if data.get("message"):
+                return str(data["message"])[:220]
+            return str(data)[:220]
+    except (json.JSONDecodeError, ValueError):
+        pass
+    return text[:220] or "no details given by provider"
+
 BASE_URL = "https://openrouter.ai/api/v1"
 REQUEST_HEADERS = {
     "HTTP-Referer": "https://github.com/Devesh-tiw/Term-AI",
@@ -29,7 +46,7 @@ REQUEST_HEADERS = {
 
 
 class LLMAuthError(Exception):
-    """Invalid / missing API key."""
+    """Invalid / missing API key — carries the provider's own message."""
 
 
 class LLMError(Exception):
@@ -41,19 +58,44 @@ class OpenRouterClient:
         self.api_key = api_key
         self.base_url = (base_url or BASE_URL).rstrip("/")
 
+    @staticmethod
+    def _error_message(resp) -> str:
+        """Human-readable message from a NON-streaming error response.
+        (Streaming responses must use aread() + extract_error_message.)"""
+        try:
+            text = resp.text
+        except Exception:  # noqa: BLE001
+            text = ""
+        return extract_error_message(text)
+
     # ------------------------------------------------------------------ core
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self.api_key}",
                 "Content-Type": "application/json", **REQUEST_HEADERS}
 
     async def validate_key(self) -> dict | None:
-        """GET /key → {'label','usage','limit','is_free_tier'} or None."""
+        """Verify the key works. OpenRouter: /key with usage info.
+        Other providers (Gemini/Groq): authenticated GET /models."""
+        if "openrouter.ai" not in self.base_url:
+            try:
+                async with httpx.AsyncClient(timeout=12) as client:
+                    resp = await client.get(f"{self.base_url}/models",
+                                            headers=self._headers())
+                    if resp.status_code in (401, 403):
+                        raise LLMAuthError(self._error_message(resp))
+                    resp.raise_for_status()
+                    return {"label": "valid", "usage": "$0.00",
+                            "limit": "provider free tier", "free_tier": True}
+            except LLMAuthError:
+                raise
+            except Exception:  # noqa: BLE001
+                return None
         try:
             async with httpx.AsyncClient(timeout=12) as client:
                 resp = await client.get(f"{self.base_url}/key",
                                         headers=self._headers())
                 if resp.status_code in (401, 403):
-                    raise LLMAuthError("Invalid API key")
+                    raise LLMAuthError(self._error_message(resp))
                 resp.raise_for_status()
                 data = resp.json().get("data", {})
                 return {
@@ -84,7 +126,7 @@ class OpenRouterClient:
             resp = await client.post(f"{self.base_url}/chat/completions",
                                      headers=self._headers(), json=payload)
             if resp.status_code in (401, 403):
-                raise LLMAuthError("Invalid API key")
+                raise LLMAuthError(self._error_message(resp))
             if resp.status_code == 429:
                 raise LLMError("Rate limited (429)")
             resp.raise_for_status()
@@ -119,7 +161,8 @@ class OpenRouterClient:
                 headers=self._headers(), json=payload,
             ) as resp:
                 if resp.status_code in (401, 403):
-                    raise LLMAuthError("Invalid API key")
+                    raw = (await resp.aread()).decode(errors="replace")[:600]
+                    raise LLMAuthError(extract_error_message(raw))
                 if resp.status_code != 200:
                     body = (await resp.aread()).decode(errors="replace")[:300]
                     raise LLMError(f"HTTP {resp.status_code}: {body}")

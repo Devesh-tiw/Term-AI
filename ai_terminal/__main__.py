@@ -35,16 +35,62 @@ from .agent import AutonomousAgent
 from .scheduler import (ReminderScheduler, parse_when,
                         send_desktop_notification)
 from .tools import ToolBox, danger_reason
+from .providers import (PROVIDERS, PROVIDER_ORDER, first_model_id,
+                        info as provider_info)
 from .persona import (COMPACTION_PROMPT, TITLE_PROMPT, build_system_prompt,
                       title_from_message)
 
-# .env discovery: project dir → app dir → cwd
-for _env_candidate in (Path(__file__).resolve().parent.parent / ".env",
-                       app_dir() / ".env",
-                       Path.cwd() / ".env"):
-    if _env_candidate.exists():
-        load_dotenv(_env_candidate)
-        break
+def _read_env_file_vars(path) -> dict:
+    """Parse a simple .env file (KEY=VALUE, quotes stripped). No magic."""
+    out = {}
+    try:
+        for line in Path(path).read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, _, v = line.partition("=")
+            out[k.strip()] = _sanitize_key(v)
+    except OSError:
+        pass
+    return out
+
+
+def resolve_api_keys(candidates: list | None = None) -> None:
+    """Fill os.environ with the BEST available key for every provider.
+
+    Priority per provider key-var:
+      1. a valid key already in the process environment
+      2. ~/.term-ai/.env            (where the in-app setup saves)
+      3. <repo>/.env,  ./env        (v2 leftovers — still honoured!)
+
+    A stale/empty/placeholder value in one file NEVER shadows a real key
+    from another. Result: if you have a key anywhere, Term-AI starts
+    silently with it — it will NOT ask you for a key again.
+    """
+    if candidates is None:
+        candidates = [app_dir() / ".env",
+                      Path(__file__).resolve().parent.parent / ".env",
+                      Path.cwd() / ".env"]
+    file_vars: dict[str, str] = {}
+    for path in candidates:
+        for k, v in _read_env_file_vars(path).items():
+            current = file_vars.get(k, "")
+            # keep the first VALID value; a placeholder/empty first value
+            # never shadows a real key found in a later file
+            if not current or _is_placeholder_key(current):
+                if v and not _is_placeholder_key(v):
+                    file_vars[k] = v
+                else:
+                    file_vars.setdefault(k, v)
+
+    for pname in PROVIDER_ORDER:
+        env_var = provider_info(pname)["key_env"]
+        current = os.environ.get(env_var, "").strip()
+        if _sanitize_key(current) and not _is_placeholder_key(current):
+            continue                      # process env already has a real key
+        candidate = _sanitize_key(file_vars.get(env_var, ""))
+        if candidate and not _is_placeholder_key(candidate):
+            os.environ[env_var] = candidate
 
 from textual import work
 from textual.app import App, ComposeResult
@@ -260,47 +306,55 @@ def match_local_action(text: str):
 #  Screens
 # --------------------------------------------------------------------------- #
 class ApiKeyScreen(Screen):
-    """One-time setup: guides the user to a free OpenRouter key."""
+    """One-time setup: gets a FREE API key for the active provider
+    (OpenRouter by default — /provider gemini | groq switches)."""
 
     CSS = """
     ApiKeyScreen { align: center middle; background: $surface; }
-    #setup-card { width: 72; height: auto; border: thick $accent;
+    #setup-card { width: 74; height: auto; border: thick $accent;
                   padding: 2 3; background: $panel; }
     #setup-title { text-style: bold; color: $accent; padding-bottom: 1; }
-    #step-indicator, #step-indicator-2 { color: $text-muted; padding-bottom: 1; }
+    #step-indicator, #step-indicator-2 { color: $text-muted;
+                                         padding-bottom: 1; }
     #step1-body, #step2-body { padding-bottom: 1; }
     #key-input { margin-bottom: 1; }
-    #setup-error { color: $error; padding-bottom: 1; }
+    #setup-error { color: $text; padding-bottom: 1; }
     #step1-buttons, #step2-buttons { height: 3; align-horizontal: right; }
     #step1-buttons Button, #step2-buttons Button { margin-left: 1; }
     """
 
+    def _info(self) -> dict:
+        return provider_info(getattr(self.app, "provider", "openrouter"))
+
     def compose(self) -> ComposeResult:
+        info = self._info()
         with Vertical(id="setup-card"):
-            yield Static("🔑  Welcome to Term-AI — one-time setup",
-                         id="setup-title")
+            yield Static(f"🔑  Welcome to Term-AI — one-time setup  "
+                         f"({info['label']})", id="setup-title")
             with Vertical(id="step-1"):
-                yield Static("Step 1 of 2 — Get your OpenRouter API key",
+                yield Static("Step 1 of 2 — Get your FREE API key",
                              id="step-indicator")
                 yield Static(
-                    "Term-AI routes every prompt through OpenRouter, which "
-                    "needs a free API key.\n\n"
-                    "1. Create a free account at openrouter.ai\n"
-                    "2. Open the Keys page and click 'Create Key'\n"
-                    "3. Copy the key (starts with sk-or-...)\n\n"
-                    f"{OPENROUTER_KEYS_URL}",
+                    f"{info['signup_hint']}\n\n"
+                    f"1. Open:  {info['keys_url']}\n"
+                    f"2. Create a key and copy it (starts with "
+                    f"'{info['key_prefix']}')\n"
+                    f"3. Paste it on the next screen\n\n"
+                    f"Prefer a different free provider? Type in the app:\n"
+                    f"   /provider gemini   ← Google, free, vision\n"
+                    f"   /provider groq     ← free & ultra-fast",
                     id="step1-body")
                 with Horizontal(id="step1-buttons"):
-                    yield Button("Open openrouter.ai/keys",
-                                 id="open-browser-btn")
+                    yield Button("Open keys page", id="open-browser-btn")
                     yield Button("Next →", id="next-btn", variant="primary")
             with Vertical(id="step-2"):
-                yield Static("Step 2 of 2 — Enter your API key",
-                             id="step-indicator-2")
-                yield Static("Paste the key you copied from OpenRouter below.",
-                             id="step2-body")
-                yield Input(placeholder="sk-or-...", password=True,
-                            id="key-input")
+                yield Static(
+                    f"Step 2 of 2 — Paste your {info['label']} key",
+                    id="step-indicator-2")
+                yield Static("It's verified live with the provider before "
+                             "saving.", id="step2-body")
+                yield Input(placeholder=info["key_prefix"] + "…",
+                            password=True, id="key-input")
                 yield Static("", id="setup-error")
                 with Horizontal(id="step2-buttons"):
                     yield Button("← Back", id="back-btn")
@@ -314,7 +368,7 @@ class ApiKeyScreen(Screen):
         bid = event.button.id
         if bid == "open-browser-btn":
             try:
-                webbrowser.open(OPENROUTER_KEYS_URL)
+                webbrowser.open(self._info()["keys_url"])
             except Exception:
                 pass
         elif bid == "next-btn":
@@ -333,35 +387,73 @@ class ApiKeyScreen(Screen):
 
     def _save_key(self) -> None:
         error = self.query_one("#setup-error", Static)
-        key = self.query_one("#key-input", Input).value.strip()
+        info = self._info()
+        key = _sanitize_key(self.query_one("#key-input", Input).value)
         if not key:
             error.update("❌ Please paste a key first.")
             return
-        if not key.startswith("sk-or-"):
-            error.update("⚠️  That doesn't look like a typical OpenRouter key "
-                         "(usually starts with sk-or-) — saving it anyway.")
+        if _is_placeholder_key(key):
+            error.update("❌ That's the example placeholder, not a real "
+                         "key. Create one at " + info["keys_url"])
+            return
+        if not key.startswith(info["key_prefix"]):
+            error.update(f"⚠️  {info['label']} keys usually start with "
+                         f"'{info['key_prefix']}' — saving anyway.")
         try:
-            self._write_env_key(key)
+            self._write_env_key(key, info["key_env"])
         except Exception as e:
             error.update(f"❌ Could not save key: {e}")
             return
-        os.environ["OPENROUTER_API_KEY"] = key
+        if hasattr(self.app, "set_api_key"):
+            self.app.set_api_key(key)
+        error.update("⏳ Key saved — verifying with the provider…")
+        self._validate_and_close(key, info)
+
+    @work(exclusive=True)
+    async def _validate_and_close(self, key: str, info: dict) -> None:
+        error = self.query_one("#setup-error", Static)
+        try:
+            client = OpenRouterClient(key, base_url=_provider_base(
+                getattr(self.app, "provider", "openrouter")))
+            info_result = await client.validate_key()
+        except LLMAuthError as auth_err:
+            error.update(
+                f"❌ REJECTED (401) — provider says: {auth_err}\n"
+                f"Your paste: {len(key)} characters. Checklist:\n"
+                "• copy the FULL key with the dashboard's copy button\n"
+                f"• from {info['keys_url']}, starts with "
+                f"'{info['key_prefix']}', no quotes/spaces\n"
+                "• key not deleted/disabled; account email verified")
+            return
+        except Exception as e:  # noqa: BLE001 — network hiccup: keep key
+            error.update(f"⚠️  Saved, but couldn't verify now ({e}). "
+                         f"Continuing — if chats fail, re-check the key.")
+            await asyncio.sleep(1.2)
+            self.app.pop_screen()
+            return
+        if info_result is None:
+            error.update("⚠️  Saved, but couldn't verify right now — "
+                         "continuing anyway.")
+        else:
+            error.update(f"✅ Key valid! ({info['label']}) — you're all set!")
+        await asyncio.sleep(0.8)
         self.app.pop_screen()
 
     @staticmethod
-    def _write_env_key(key: str) -> None:
+    def _write_env_key(key: str, env_var: str = "OPENROUTER_API_KEY") -> None:
         env_path = app_dir() / ".env"
         lines: list[str] = []
         found = False
+        prefix = f"{env_var}="
         if env_path.exists():
             for line in env_path.read_text().splitlines():
-                if line.strip().startswith("OPENROUTER_API_KEY="):
-                    lines.append(f"OPENROUTER_API_KEY={key}")
+                if line.strip().startswith(prefix):
+                    lines.append(f"{env_var}={key}")
                     found = True
                 else:
                     lines.append(line)
         if not found:
-            lines.append(f"OPENROUTER_API_KEY={key}")
+            lines.append(f"{env_var}={key}")
         env_path.parent.mkdir(parents=True, exist_ok=True)
         env_path.write_text("\n".join(lines) + "\n")
 
@@ -387,8 +479,8 @@ class ConfirmCommandScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="confirm-card"):
-            yield Static(f"🛡️  Term-AI wants to run this {self.kind} "
-                         f"(flagged as risky):", id="confirm-title")
+            yield Static(f"⚠️  Confirm — {self.kind}:",
+                         id="confirm-title")
             yield Static(self.command, id="confirm-command")
             with Horizontal(id="confirm-buttons"):
                 yield Button("❌ Skip", id="skip-btn")
@@ -405,6 +497,49 @@ class ConfirmCommandScreen(ModalScreen[bool]):
 
 
 FALLBACK_MODELS = [("OpenRouter Auto-Free Router", "openrouter/free")]
+
+_PLACEHOLDER_KEYS = {"", "your_api_key_here", "sk-or-...", "changeme",
+                     "xxx", "test", "none", "null"}
+
+
+def _is_placeholder_key(key: str) -> bool:
+    """True for empty/example keys copied straight from .env.example."""
+    k = (key or "").strip().strip('"').strip("'")
+    if k.lower() in _PLACEHOLDER_KEYS:
+        return True
+    return k.startswith("sk-or-") and "..." in k
+
+
+def _provider_base(provider: str) -> str | None:
+    """base_url for non-OpenRouter providers; None for OpenRouter so the
+    client uses the module-level default (patchable in tests)."""
+    if provider == "openrouter":
+        return None
+    return provider_info(provider)["base_url"]
+
+
+def _sanitize_key(key: str) -> str:
+    """Strip whitespace, surrounding quotes and invisible characters that
+    users commonly paste together with the key ('"sk-or-…"' with quotes,
+    trailing newlines, zero-width chars). A pasted-with-quotes key ALWAYS
+    authenticates as invalid — the classic 'my correct key says invalid'
+    bug. This kills it."""
+    k = (key or "").strip()
+    if len(k) >= 2 and k[0] == k[-1] and k[0] in ('"', "'"):
+        k = k[1:-1].strip()
+    return k.replace("\u200b", "").replace("\ufeff", "").strip()
+
+
+def _mask_key(key: str) -> str:
+    key = (key or "").strip()
+    if not key:
+        return "(no key)"
+    if len(key) <= 12:
+        return key[:4] + "…"
+    return f"{key[:9]}…{key[-4:]}"
+
+
+resolve_api_keys()   # noqa: E305 — must run after the helpers above
 
 WELCOME = """### 🤖 Term-AI v3 — Autonomous Assistant
 
@@ -494,9 +629,15 @@ class AITerminalApp(App):
         super().__init__(**kwargs)
         # --- core services -------------------------------------------------
         self.cfg = get_config()
+        self.provider = getattr(self.cfg, "provider", "openrouter") or "openrouter"
         self.db = Database()
-        api_key = os.environ.get("OPENROUTER_API_KEY", "")
-        self.llm = OpenRouterClient(api_key) if api_key else None
+        pinfo = provider_info(self.provider)
+        api_key = _sanitize_key(os.environ.get(pinfo["key_env"], ""))
+        if _is_placeholder_key(api_key):
+            api_key = ""    # e.g. .env.example copied verbatim → run setup
+        self.llm = OpenRouterClient(api_key,
+                                    base_url=_provider_base(self.provider)) \
+            if api_key else None
         self.toolbox = ToolBox(self.db, confirm_cb=self._confirm_tool)
         self.memory = MemoryManager(self.db, self.cfg, self.llm)
         self.agent = AutonomousAgent(self.llm, self.toolbox, self.memory,
@@ -515,6 +656,21 @@ class AITerminalApp(App):
         self._started_at = datetime.now().astimezone()
         # --- hardware -------------------------------------------------------
         self.voice = VoiceEngine(self.cfg.tts_voice)
+
+    def set_api_key(self, key: str, provider: str | None = None) -> None:
+        """Hot-swap the API key (and optionally the provider) in the RUNNING
+        app — no restart. Rebuilds the LLM client, re-points memory
+        extraction at it and recreates the agent."""
+        if provider and provider in PROVIDERS:
+            self.provider = provider
+            self.cfg.update("provider", provider)
+        pinfo = provider_info(self.provider)
+        key = _sanitize_key(key)
+        os.environ[pinfo["key_env"]] = key
+        self.llm = OpenRouterClient(key, base_url=_provider_base(self.provider))
+        self.memory.client = self.llm
+        self.agent = AutonomousAgent(self.llm, self.toolbox, self.memory,
+                                     self.cfg)
 
     # =======================================================================
     #  UI composition
@@ -560,6 +716,11 @@ class AITerminalApp(App):
         self._update_voice_bar()
         if self.llm is None:
             self.push_screen(ApiKeyScreen())
+        else:
+            penv = provider_info(self.provider)["key_env"]
+            self._set_status(f"🔑 key {_mask_key(os.environ.get(penv, ''))} "
+                             f"loaded from .env — /keytest to verify, "
+                             f"/key to change")
 
     @work(thread=True)
     def preload_voice_model(self) -> None:
@@ -572,20 +733,33 @@ class AITerminalApp(App):
     async def load_models_async(self) -> None:
         selector = self.query_one("#model-selector", Select)
         status = self.query_one("#status-label", Static)
-        try:
-            catalog = await aget_model_catalog()
-            self._models = [(m["label"], m["id"]) for m in catalog]
-            self._vision_ids = {m["id"] for m in catalog if m.get("vision")}
+        if self.provider != "openrouter":
+            pinfo = provider_info(self.provider)
+            self._models = [(label, mid) for label, mid, _v in pinfo["models"]]
+            self._vision_ids = {mid for _l, mid, v in pinfo["models"] if v}
             selector.set_options(self._models)
-            preferred = self.cfg.default_model
             ids = [mid for _, mid in self._models]
+            preferred = self.cfg.default_model
             selector.value = preferred if preferred in ids else \
                 (ids[0] if ids else FALLBACK_MODELS[0][1])
-            status.update(f"✅ {len(self._models)} free models loaded.")
-        except Exception as e:
-            status.update(f"⚠️  Model load failed: {e}")
-            selector.set_options(FALLBACK_MODELS)
-            selector.value = FALLBACK_MODELS[0][1]
+            status.update(f"✅ {len(self._models)} {pinfo['label']} models "
+                          f"ready.")
+        else:
+            try:
+                catalog = await aget_model_catalog()
+                self._models = [(m["label"], m["id"]) for m in catalog]
+                self._vision_ids = {m["id"] for m in catalog
+                                    if m.get("vision")}
+                selector.set_options(self._models)
+                preferred = self.cfg.default_model
+                ids = [mid for _, mid in self._models]
+                selector.value = preferred if preferred in ids else \
+                    (ids[0] if ids else FALLBACK_MODELS[0][1])
+                status.update(f"✅ {len(self._models)} free models loaded.")
+            except Exception as e:
+                status.update(f"⚠️  Model load failed: {e}")
+                selector.set_options(FALLBACK_MODELS)
+                selector.value = FALLBACK_MODELS[0][1]
         # restore most recent session if it exists
         last = self.db.last_session_id()
         if last is not None:
@@ -674,6 +848,8 @@ class AITerminalApp(App):
             self._set_status("⚠️  Select a model first!")
             return
 
+        selected = self._maybe_switch_to_vision(selected, image_paths)
+
         if self.agent_mode:
             self._agent_worker(prompt_text, user_prompt, selected)
         else:
@@ -684,6 +860,58 @@ class AITerminalApp(App):
     # =======================================================================
     def _failover_candidates(self, primary: str) -> list[str]:
         return [mid for _label, mid in self._models if mid != primary][:3]
+
+    def _maybe_switch_to_vision(self, selected: str, image_paths: list) -> str:
+        """README promise, implemented: if the user attaches images and the
+        selected model can't see, auto-switch to a vision-capable model."""
+        if not image_paths or not self._vision_ids:
+            return selected
+        if selected in self._vision_ids:
+            return selected
+        vision_model = next((mid for _label, mid in self._models
+                             if mid in self._vision_ids), None)
+        if vision_model:
+            self._set_status(f"🖼️  Image attached → switched to vision model "
+                             f"{vision_model.split('/')[-1]}")
+            return vision_model
+        return selected
+
+    async def _rescue_with_free_providers(self, messages: list):
+        """FREE-first promise: if the current provider is exhausted
+        (rate-limit, outage), transparently retry with another FREE provider
+        the user already has a key for. Returns (reply, note_md) or None."""
+        for pname in PROVIDER_ORDER:
+            if pname == self.provider:
+                continue
+            pinfo = provider_info(pname)
+            key = _sanitize_key(os.environ.get(pinfo["key_env"], ""))
+            if not key or _is_placeholder_key(key):
+                continue
+            old_label = provider_info(self.provider)["label"]
+            self._set_status(f"🔁 {old_label} unavailable — trying "
+                             f"{pinfo['label']}…")
+            try:
+                self.set_api_key(key, pname)   # sticky switch, persisted
+            except Exception:  # noqa: BLE001
+                continue
+            self.load_models_async()
+            target_model = first_model_id(pname) or "openrouter/free"
+            try:
+                reply = ""
+                async for piece in stream_with_failover(
+                    self.llm, messages, target_model,
+                    [],
+                    temperature=float(self.cfg.temperature),
+                    max_tokens=self.cfg.max_reply_tokens,
+                ):
+                    reply += piece
+                if reply.strip():
+                    note = (f"🔁 *{old_label} was exhausted — auto-switched "
+                            f"to **{pinfo['label']}** (free).*\n\n")
+                    return reply, note
+            except Exception:  # noqa: BLE001 — try the next provider
+                continue
+        return None
 
     @work(exclusive=True, group="llm")
     async def _chat_worker(self, full_prompt: str, display_prompt: str,
@@ -718,8 +946,11 @@ class AITerminalApp(App):
         messages = [{"role": "system", "content": system}] + \
             self.chat_history + [{"role": "user", "content": user_content}]
 
-        # 3) stream the reply with automatic model failover -----------------
+        # 3) stream the reply with automatic model failover + cross-provider
+        #    rescue (if this FREE provider is exhausted, transparently try the
+        #    next free provider the user has a key for)
         reply_text = ""
+        rescue_note = ""
         last_render = 0.0
         stream_prefix = (f"### 💬 You:\n{display_prompt}\n\n"
                          f"### 🤖 {name}:\n")
@@ -735,26 +966,49 @@ class AITerminalApp(App):
                 reply_text += piece
                 now = time.monotonic()
                 if now - last_render > 0.12:      # live token streaming
-                    self._update_last_turn(stream_prefix + reply_text + " ▌")
+                    self._update_last_turn(stream_prefix + rescue_note +
+                                           reply_text + " ▌")
                     last_render = now
             if not reply_text.strip():
                 raise LLMError("empty reply")
-        except LLMAuthError:
+        except LLMAuthError as auth_err:
+            penv = provider_info(self.provider)["key_env"]
+            raw_key = os.environ.get(penv, "")
             self._update_last_turn(
-                f"### 💬 You:\n{display_prompt}\n\n❌ **Invalid API key.** "
-                f"Fix it with a new one:")
+                f"### 💬 You:\n{display_prompt}\n\n"
+                f"❌ **{provider_info(self.provider)['label']} rejected the "
+                f"key** (401)\n\n"
+                f"**Provider's own reason:** {auth_err}\n\n"
+                f"Key in use: `{_mask_key(raw_key)}` · {len(raw_key)} "
+                f"characters\n\n"
+                f"**Fix, in order:**\n"
+                f"1. `/keytest` — re-tests the saved key with a REAL chat "
+                f"call and shows the exact result\n"
+                f"2. Create a fresh key at "
+                f"{provider_info(self.provider)['keys_url']} → use their "
+                f"**copy button** → `/key` → paste\n"
+                f"3. Still rejected for every new key? Check your OpenRouter "
+                f"account: email must be verified, key not disabled — "
+                f"openrouter.ai/settings/keys\n"
+                f"4. Or switch FREE instantly: `/provider gemini` · "
+                f"`/provider groq`")
             self.push_screen(ApiKeyScreen())
             return
-        except Exception as e:  # noqa: BLE001
-            err = f"### 💬 You:\n{display_prompt}\n\n" \
-                  f"❌ **Error:**\n```\n{e}\n```"
-            self._update_last_turn(err)
-            self.db.add_message(self.session_id, "assistant", str(e))
-            self._set_status("❌ Error.")
-            return
+        except Exception as primary_err:  # noqa: BLE001
+            rescued = await self._rescue_with_free_providers(messages)
+            if rescued is None:
+                err = f"### 💬 You:\n{display_prompt}\n\n" \
+                      f"❌ **Error:**\n```\n{primary_err}\n```"
+                self._update_last_turn(err)
+                self.db.add_message(self.session_id, "assistant",
+                                    str(primary_err))
+                self._set_status("❌ Error.")
+                return
+            reply_text, rescue_note = rescued
 
         # 4) render + persist -----------------------------------------------
         self._update_last_turn(f"### 💬 You:\n{display_prompt}\n\n"
+                               f"{rescue_note}"
                                f"### 🤖 {name}:\n{reply_text}")
         self.db.add_message(self.session_id, "assistant", reply_text,
                             model=model_id,
@@ -970,6 +1224,7 @@ class AITerminalApp(App):
             "/forget": lambda: self._cmd_forget(rest),
             "/remind": lambda: self._cmd_remind(text),
             "/reminders": lambda: self._cmd_reminders(),
+            "/delete": lambda: self._cmd_delete(text),
             "/note": lambda: self._cmd_note(text),
             "/notes": lambda: self._cmd_notes(rest),
             "/todo": lambda: self._cmd_todo(text),
@@ -981,6 +1236,9 @@ class AITerminalApp(App):
             "/config": lambda: self._cmd_config(),
             "/models": lambda: self.load_models_async(),
             "/model": lambda: self._cmd_model(rest),
+            "/provider": lambda: self._cmd_provider(rest),
+            "/key": lambda: self.push_screen(ApiKeyScreen()),
+            "/keytest": lambda: self._cmd_keytest(),
             "/name": lambda: self._cmd_name(rest),
             "/shell": lambda: self._cmd_manual_tool(text),
             "/read": lambda: self._cmd_manual_tool(text),
@@ -1015,6 +1273,8 @@ class AITerminalApp(App):
             "| `/remind <when> <what>` | Reminder (e.g. `/remind 10m stretch`) |\n"
             "| `/reminders` | Pending reminders |\n"
             "| `/note <title> :: <text>` | Save a note |\n"
+            "| `/delete history` · `/delete session <id>` · `/delete all` | "
+            "Delete SQL history (with confirmation) |\n"
             "| `/notes [query]` | Search notes |\n"
             "| `/todo <task>` · `/todos` · `/done <id>` | To-do list |\n\n"
             "**Power**\n"
@@ -1023,6 +1283,9 @@ class AITerminalApp(App):
             "| `/shell <cmd>` · `/read <p>` · `/write <p> <t>` · `/fetch <url>` | "
             "Direct tools |\n"
             "| `/model <id>` · `/models` | Switch/refresh models |\n"
+            "| `/provider` · `/provider gemini` / `groq` | Switch FREE AI provider |\n"
+            "| `/key` | Paste/replace the API key |\n"
+            "| `/keytest` | Full key diagnosis — shows the provider's own reason |\n"
             "| `/name <newname>` | Rename me |\n"
             "| `/config` · `/status` · `/doctor` | Settings & health |\n"
         )
@@ -1205,6 +1468,137 @@ class AITerminalApp(App):
         self._append_turn("### ⏰ Pending reminders\n\n| ID | When (UTC) | "
                           "What |\n|---|---|---|\n" + rows)
 
+    # ------------------------------------------------------------------ delete
+    def _cmd_delete(self, text: str) -> None:
+        """`/delete history|session <id>|memories|notes|todos|reminders|all`
+        — everything is confirmed with a modal before anything is removed."""
+        parts = text.split(maxsplit=2)
+        target = parts[1].lower() if len(parts) > 1 else ""
+        arg = parts[2].strip() if len(parts) > 2 else ""
+        stats = self.db.stats()
+
+        if target == "history":
+            self._confirm_delete(
+                f"delete ALL chat history?\n\n"
+                f"⚠️  {stats['sessions']} session(s) and {stats['messages']} "
+                f"message(s) will be PERMANENTLY removed from SQL.\n"
+                f"(memories, notes, to-dos and reminders are kept)",
+                self._do_delete_all_history)
+        elif target == "session":
+            if not arg.isdigit():
+                self._append_turn("Usage: `/delete session <id>` — "
+                                  "see `/sessions`.")
+                return
+            sid = int(arg)
+            session = self.db.get_session(sid)
+            if session is None:
+                self._append_turn(f"❌ No session #{sid}.")
+                return
+            self._confirm_delete(
+                f"delete session #{sid} — “{session['title']}” "
+                f"({self.db.count_messages(sid)} messages)?",
+                lambda: self._do_delete_session(sid))
+        elif target == "memories":
+            self._confirm_delete(
+                f"forget ALL {stats['memories']} long-term memory item(s) "
+                f"about you?", self._do_delete_memories)
+        elif target == "notes":
+            self._confirm_delete(f"delete ALL {stats['notes']} note(s)?",
+                                 self._do_delete_notes)
+        elif target == "todos":
+            self._confirm_delete("delete ALL to-dos (open and done)?",
+                                 self._do_delete_todos)
+        elif target == "reminders":
+            self._confirm_delete(
+                f"delete ALL {stats['reminders_pending']} pending "
+                f"reminder(s)?", self._do_delete_reminders)
+        elif target == "all":
+            self._confirm_delete(
+                "nuke EVERYTHING?\n\n"
+                f"⚠️  {stats['sessions']} session(s), {stats['messages']} "
+                f"message(s), {stats['memories']} memories, "
+                f"{stats['notes']} notes, {stats['reminders_pending']} "
+                f"reminders, {stats['todos_open']} open to-do(s) — all "
+                f"permanently removed.", self._do_delete_all)
+        else:
+            self._append_turn(
+                "### 🗑️ Delete — choose what to remove\n\n"
+                "| Command | Removes |\n|---|---|\n"
+                "| `/delete history` | ALL chats & messages (kept: memories, "
+                "notes, to-dos, reminders) |\n"
+                "| `/delete session <id>` | One chat |\n"
+                "| `/delete memories` | Everything I remember about you |\n"
+                "| `/delete notes` | All notes |\n"
+                "| `/delete todos` | All to-dos |\n"
+                "| `/delete reminders` | All reminders |\n"
+                "| `/delete all` | Everything above |\n\n"
+                "Every delete asks for confirmation first — nothing goes "
+                "without your ✅.")
+
+    @work(exclusive=False, group="confirm")
+    async def _confirm_delete(self, description: str, action) -> None:
+        ok = await self.push_screen_wait(
+            ConfirmCommandScreen(description, "DELETE — cannot be undone"))
+        if ok:
+            action()
+        else:
+            self._append_turn("🚫 Deleted nothing.")
+
+    def _do_delete_all_history(self) -> None:
+        removed = self.db.delete_all_history()
+        self.session_id = None
+        self.session_summary = ""
+        self.chat_history = []
+        self.visible_transcript = []
+        self._render_transcript()
+        self.sub_title = "history wiped"
+        self._append_turn(
+            f"🗑️ **Deleted all chat history** — {removed} session(s) removed "
+            f"from SQL. Fresh start! (Your memories, notes and to-dos are "
+            f"safe.)")
+
+    def _do_delete_session(self, sid: int) -> None:
+        self.db.delete_session(sid)
+        if self.session_id == sid:
+            self.session_id = None
+            self.session_summary = ""
+            self.chat_history = []
+            self.visible_transcript = []
+            self._render_transcript()
+        self._append_turn(f"🗑️ Session #{sid} deleted from SQL.")
+
+    def _do_delete_memories(self) -> None:
+        n = self.db.clear_memories()
+        self._append_turn(f"🗑️ Forgot everything — {n} memory item(s) "
+                          f"deleted.")
+
+    def _do_delete_notes(self) -> None:
+        n = self.db.clear_notes()
+        self._append_turn(f"🗑️ {n} note(s) deleted.")
+
+    def _do_delete_todos(self) -> None:
+        n = self.db.clear_todos()
+        self._append_turn(f"🗑️ {n} to-do(s) deleted.")
+
+    def _do_delete_reminders(self) -> None:
+        n = self.db.clear_reminders()
+        self._append_turn(f"🗑️ {n} reminder(s) deleted.")
+
+    def _do_delete_all(self) -> None:
+        self.db.delete_all_history()
+        m = self.db.clear_memories()
+        n = self.db.clear_notes()
+        t = self.db.clear_todos()
+        r = self.db.clear_reminders()
+        self.session_id = None
+        self.session_summary = ""
+        self.chat_history = []
+        self.visible_transcript = []
+        self._render_transcript()
+        self._append_turn(
+            f"🗑️ **Everything wiped:** all chats, {m} memories, {n} notes, "
+            f"{t} to-dos, {r} reminders. Term-AI is brand new again.")
+
     def _cmd_note(self, text: str) -> None:
         body = text[len("/note"):].strip()
         if not body:
@@ -1327,19 +1721,22 @@ class AITerminalApp(App):
             except Exception as e:
                 checks.append(f"- ❌ {name} — {e}")
 
-        key = os.environ.get("OPENROUTER_API_KEY", "")
+        pinfo = provider_info(self.provider)
+        key = os.environ.get(pinfo["key_env"], "").strip()
         if not key:
-            checks.append("- ❌ OPENROUTER_API_KEY not set — run the app, the "
-                          "setup screen appears automatically")
+            checks.append(f"- ❌ {pinfo['key_env']} not set — get a free key "
+                          f"at {pinfo['keys_url']} (or run /key)")
         else:
             async def _keycheck():
-                info = await self.llm.validate_key()
+                client = self.llm or OpenRouterClient(
+                    key, base_url=_provider_base(self.provider))
+                info = await client.validate_key()
                 if info is None:
-                    raise RuntimeError("could not reach OpenRouter")
+                    raise RuntimeError("could not reach the provider")
                 if info.get("free_tier"):
                     return "free tier ok"
-                return f"usage {info['usage']}"
-            await check("OpenRouter API key", _keycheck())
+                return f"usage {info.get('usage', '?')}"
+            await check(f"{pinfo['label']} API key", _keycheck())
 
         async def _net():
             import httpx as _hx
@@ -1391,6 +1788,116 @@ class AITerminalApp(App):
             selector.value = model_id  # allow any OpenRouter id
             self._append_turn(f"🧭 Model set to `{model_id}` (not in the free "
                               f"list — will use it anyway).")
+
+    @work(group="keytest", exclusive=False)
+    async def _cmd_keytest(self) -> None:
+        """THE definitive key diagnostic: two checks —
+        (1) authentication against the provider,
+        (2) a REAL chat call through the exact same path chats use.
+        If check 2 passes, chatting works. Period."""
+        pinfo = provider_info(self.provider)
+        key = _sanitize_key(os.environ.get(pinfo["key_env"], ""))
+        self._append_turn("🔍 Running full key test…")
+        if not key:
+            self._update_last_turn(
+                f"❌ No key saved for **{pinfo['label']}**. Free key: "
+                f"{pinfo['keys_url']} → then `/key`.")
+            return
+        client = self.llm or OpenRouterClient(
+            key, base_url=_provider_base(self.provider))
+        # --- check 1: authentication -------------------------------------
+        try:
+            info = await client.validate_key()
+        except LLMAuthError as auth_err:
+            self._update_last_turn(
+                f"### 🔍 Key test — ❌ REJECTED\n\n"
+                f"**Provider's reason:** {auth_err}\n\n"
+                f"Key `{_mask_key(key)}` · {len(key)} chars\n\n"
+                f"→ fresh key from {pinfo['keys_url']} (copy button), "
+                f"then `/key`\n"
+                f"→ or FREE elsewhere: `/provider gemini` · `/provider groq`")
+            return
+        except Exception as e:  # noqa: BLE001
+            self._update_last_turn(
+                f"### 🔍 Key test — ⚠️ cannot reach {pinfo['label']}\n\n"
+                f"```\n{e}\n```\n\nCheck internet, retry `/keytest`.")
+            return
+        auth_line = (f"✅ authentication OK"
+                     + (f" — usage {info.get('usage', '?')} of "
+                        f"{info.get('limit', '?')}" if info else ""))
+        # --- check 2: REAL chat call, identical to normal chatting -------
+        try:
+            model = str(self.query_one("#model-selector", Select).value)
+        except Exception:  # noqa: BLE001
+            model = first_model_id(self.provider) or "openrouter/free"
+        try:
+            reply = await client.chat(
+                [{"role": "user", "content": "Reply with just: OK"}],
+                model, temperature=0.0, max_tokens=8, timeout=60)
+            self._update_last_turn(
+                f"### 🔍 Key test — ✅ FULLY WORKING\n\n"
+                f"- {auth_line}\n"
+                f"- real chat call via `{model}`: ✅ replied "
+                f"“{reply.strip()[:40]}”\n\n"
+                f"Chatting WILL work. If a message ever fails now, it's "
+                f"rate-limiting (429), never the key.")
+        except LLMAuthError as chat_auth_err:
+            self._update_last_turn(
+                f"### 🔍 Key test — ⚠️ odd state caught\n\n"
+                f"- {auth_line}\n- but a real chat call got: "
+                f"{chat_auth_err}\n\n"
+                f"This is exactly the validation paradox — screenshot this "
+                f"and also try `/model` → a different model, or `/provider "
+                f"gemini`.")
+        except Exception as chat_err:  # noqa: BLE001
+            self._update_last_turn(
+                f"### 🔍 Key test — ✅ KEY IS VALID\n\n"
+                f"- {auth_line}\n"
+                f"- real chat call via `{model}` failed — but NOT because "
+                f"of the key:\n```\n{chat_err}\n```\n"
+                f"That model is busy/unavailable (429). Switch model in the "
+                f"dropdown or `/provider gemini` / `/provider groq`.")
+
+    def _cmd_provider(self, name: str) -> None:
+        name = (name or "").strip().lower()
+        if not name:
+            rows = "\n".join(
+                f"| {'➜' if p == self.provider else ' '} `{p}` | "
+                f"{provider_info(p)['label']} | "
+                f"`{provider_info(p)['key_env']}` |"
+                for p in PROVIDER_ORDER)
+            key_state = "✅ set" if self.llm else "❌ missing"
+            self._append_turn(
+                f"### 🌐 Providers (current: **{self.provider}**, key "
+                f"{key_state})\n\n| | Provider | Key variable |\n"
+                f"|---|---|---|\n{rows}\n\n"
+                f"Switch: `/provider gemini` or `/provider groq` — then "
+                f"`/key` to paste that provider's free key.\n"
+                f"Get keys: openrouter.ai/settings/keys · "
+                f"aistudio.google.com/apikey · console.groq.com/keys")
+            return
+        if name not in PROVIDERS:
+            self._append_turn(f"❌ Unknown provider `{name}`. Options: "
+                              f"{', '.join(PROVIDER_ORDER)}")
+            return
+        pinfo = provider_info(name)
+        key = _sanitize_key(os.environ.get(pinfo["key_env"], ""))
+        if not key or _is_placeholder_key(key):
+            self.provider = name
+            self.cfg.update("provider", name)
+            self.load_models_async()      # refresh dropdown for new provider
+            self._append_turn(
+                f"🌐 Switched to **{pinfo['label']}**.\n\n"
+                f"1. Get your free key: {pinfo['keys_url']}\n"
+                f"2. Paste it in the window that just opened — verified "
+                f"instantly, no restart.")
+            self.push_screen(ApiKeyScreen())
+        else:
+            self.set_api_key(key, name)
+            self.load_models_async()      # refresh dropdown for new provider
+            self._append_turn(
+                f"🌐 Switched to **{pinfo['label']}** using your saved key "
+                f"— ready to chat.")
 
     def _cmd_name(self, new_name: str) -> None:
         new_name = new_name.strip()

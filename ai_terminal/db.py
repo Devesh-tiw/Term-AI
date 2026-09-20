@@ -188,6 +188,33 @@ class Database:
             conn.execute("DELETE FROM messages WHERE session_id=?", (session_id,))
             conn.execute("DELETE FROM sessions WHERE id=?", (session_id,))
 
+    def delete_all_history(self) -> int:
+        """Wipe ALL chats (sessions + messages). Returns sessions removed.
+        Memories, notes, to-dos and reminders are NOT touched."""
+        with self._connect() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0]
+            conn.execute("DELETE FROM messages")
+            conn.execute("DELETE FROM sessions")
+            return int(n)
+
+    def clear_reminders(self) -> int:
+        with self._connect() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM reminders").fetchone()[0]
+            conn.execute("DELETE FROM reminders")
+            return int(n)
+
+    def clear_notes(self) -> int:
+        with self._connect() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+            conn.execute("DELETE FROM notes")
+            return int(n)
+
+    def clear_todos(self) -> int:
+        with self._connect() as conn:
+            n = conn.execute("SELECT COUNT(*) FROM todos").fetchone()[0]
+            conn.execute("DELETE FROM todos")
+            return int(n)
+
     # ================================================================ messages
     def add_message(
         self,
