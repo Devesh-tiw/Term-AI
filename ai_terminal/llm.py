@@ -125,8 +125,14 @@ class OpenRouterClient:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(f"{self.base_url}/chat/completions",
                                      headers=self._headers(), json=payload)
-            if resp.status_code in (401, 403):
+            if resp.status_code == 401:
                 raise LLMAuthError(self._error_message(resp))
+            if resp.status_code in (402, 403):
+                # MODEL-level problem (needs credits / tier / moderation) —
+                # NOT a key problem: failover should try another model.
+                raise LLMError(
+                    f"model unavailable ({resp.status_code}): "
+                    f"{self._error_message(resp)}")
             if resp.status_code == 429:
                 raise LLMError("Rate limited (429)")
             resp.raise_for_status()
@@ -160,9 +166,14 @@ class OpenRouterClient:
                 "POST", f"{self.base_url}/chat/completions",
                 headers=self._headers(), json=payload,
             ) as resp:
-                if resp.status_code in (401, 403):
+                if resp.status_code == 401:
                     raw = (await resp.aread()).decode(errors="replace")[:600]
                     raise LLMAuthError(extract_error_message(raw))
+                if resp.status_code in (402, 403):
+                    raw = (await resp.aread()).decode(errors="replace")[:600]
+                    raise LLMError(
+                        f"model unavailable ({resp.status_code}): "
+                        f"{extract_error_message(raw)}")
                 if resp.status_code != 200:
                     body = (await resp.aread()).decode(errors="replace")[:300]
                     raise LLMError(f"HTTP {resp.status_code}: {body}")

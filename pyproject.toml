@@ -47,6 +47,10 @@ voice = [
     "numpy>=1.24.0",
     "edge-tts>=6.1.0",
 ]
+tray = [
+    "pystray>=0.19.0",
+    "Pillow>=10.0.0",
+]
 dev = [
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
@@ -60,6 +64,7 @@ Issues = "https://github.com/Devesh-tiw/Term-AI/issues"
 [project.scripts]
 ai-agent = "ai_terminal.__main__:main"
 term-ai = "ai_terminal.__main__:main"
+term-ai-tray = "ai_terminal.tray:main"
 
 [tool.setuptools]
 packages = ["ai_terminal"]

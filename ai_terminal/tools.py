@@ -176,6 +176,10 @@ class ToolBox:
         R(Tool("list_processes", "System",
                "Top processes by CPU/memory usage.",
                "list_processes(limit: int = 15)", self.t_list_processes))
+        R(Tool("screenshot", "Desktop",
+               "Capture a screenshot of the user's screen; returns the "
+               "saved PNG path.",
+               "screenshot()", self.t_screenshot))
         R(Tool("datetime_now", "Info",
                "Current local date, time, weekday and timezone.",
                "datetime_now()", self.t_datetime))
@@ -671,6 +675,12 @@ class ToolBox:
                 return _cap(header + "\n" + "\n".join(body[:limit]), 4000)
         except Exception as e:
             return f"❌ Could not list processes: {e}"
+
+    async def t_screenshot(self) -> str:
+        from .screen import capture_screenshot
+        path = capture_screenshot()
+        return (f"📸 Screenshot saved: {path}\n"
+                f"(The user can now ask a vision model about it via /screen.)")
 
     async def t_datetime(self) -> str:
         now = datetime.now().astimezone()

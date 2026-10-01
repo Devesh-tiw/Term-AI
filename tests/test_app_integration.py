@@ -178,11 +178,17 @@ async def test_full_app_flow(tmp_path, mock_server, monkeypatch):
                    for b in app.visible_transcript)
 
         # ---------- 3. more slash commands ----------
-        for cmd in ("/tools", "/help", "/sessions", "/config", "/reminders",
+        for cmd in ("/tools", "/help", "/history", "/config", "/reminders",
                     "/todos", "/status"):
             inp.value = cmd
             await pilot.press("enter")
             await pilot.pause(0.2)
+            # /history opens a modal section — close it like a user would
+            from ai_terminal.__main__ import HistoryScreen
+            if any(isinstance(s, HistoryScreen)
+                   for s in app.screen_stack):
+                await pilot.press("escape")
+                await pilot.pause(0.2)
         assert any("list_dir" in b for b in app.visible_transcript), \
             "/tools output missing"
 
@@ -534,3 +540,65 @@ async def test_delete_history_with_confirmation(tmp_path, mock_server,
         assert app.session_id is None and not app.chat_history
         assert any("Deleted all chat history" in b
                    for b in app.visible_transcript)
+
+# --------------------------------------------------------------------------- #
+#  /history — separate section; main screen stays clean after startup
+# --------------------------------------------------------------------------- #
+@pytest.mark.asyncio
+async def test_history_section_and_clean_main_screen(tmp_path, mock_server,
+                                                     monkeypatch):
+    home = tmp_path / "taihome"
+    home.mkdir()
+    monkeypatch.setenv("TERM_AI_HOME", str(home))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-fake")
+    import ai_terminal.llm as llm_mod
+    import ai_terminal.open_router as or_mod
+    monkeypatch.setattr(llm_mod, "BASE_URL", mock_server + "/api/v1")
+    monkeypatch.setattr(or_mod, "MODELS_ENDPOINT",
+                        mock_server + "/api/v1/models")
+    monkeypatch.setattr(or_mod, "CACHE_FILE", tmp_path / "mc.json")
+    monkeypatch.setattr(or_mod, "CACHE_DIR", tmp_path)
+
+    from ai_terminal.__main__ import AITerminalApp, HistoryScreen
+    from textual.widgets import Input, ListView
+
+    app = AITerminalApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        for _ in range(20):
+            await pilot.pause(0.05)
+            if len(app._models) >= 2:
+                break
+        # clean main screen: no session auto-loaded at startup
+        assert app.session_id is None
+        assert app.chat_history == []
+
+        # create a chat
+        inp = app.query_one("#prompt-input", Input)
+        inp.focus()
+        inp.value = "remember my history test"
+        await pilot.press("enter")
+        for _ in range(80):
+            await pilot.pause(0.05)
+            if app.chat_history:
+                break
+        sid = app.session_id
+        assert sid is not None
+
+        # fresh main screen → open the history section
+        app.action_new_chat()
+        await pilot.pause(0.1)
+        inp.value = "/history"
+        await pilot.press("enter")
+        await pilot.pause(0.4)
+        assert any(isinstance(s, HistoryScreen) for s in app.screen_stack), \
+            "history section did not open"
+        lv = app.screen.query_one("#history-list", ListView)
+        assert len(lv.children) >= 1, "history list is empty"
+        # resume: select the first row
+        await pilot.press("enter")
+        await pilot.pause(0.4)
+        assert not any(isinstance(s, HistoryScreen)
+                       for s in app.screen_stack), "screen did not close"
+        assert app.session_id == sid, "history resume did not load the chat"
+        assert app.chat_history, "resumed chat has no history"

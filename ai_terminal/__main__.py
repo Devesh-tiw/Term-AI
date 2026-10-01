@@ -16,6 +16,7 @@ import platform
 import re
 import subprocess
 import tempfile
+import sys
 import threading
 import time
 import webbrowser
@@ -97,8 +98,9 @@ from textual.app import App, ComposeResult
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
 from textual.reactive import reactive
 from textual.screen import ModalScreen, Screen
-from textual.widgets import (Button, Footer, Header, Input, Markdown, Select,
-                             Static, Switch, TextArea)
+from textual.widgets import (Button, Footer, Header, Input, Label, ListView,
+                             ListItem, Markdown, Select, Static, Switch,
+                             TextArea)
 
 OPENROUTER_KEYS_URL = "https://openrouter.ai/keys"
 
@@ -458,6 +460,54 @@ class ApiKeyScreen(Screen):
         env_path.write_text("\n".join(lines) + "\n")
 
 
+class HistoryScreen(ModalScreen):
+    """🕘 Chat history — a separate section, so the main screen stays clean
+    like ChatGPT. Pick a chat to resume, Esc to go back."""
+
+    CSS = """
+    HistoryScreen { align: center middle; }
+    #history-card { width: 90; height: 70%; border: thick $accent;
+                    padding: 1 2; background: $panel; }
+    #history-title { text-style: bold; color: $accent; padding-bottom: 1; }
+    #history-list { height: 1fr; border: solid $surface-darken-2; }
+    #history-hint { color: $text-muted; padding-top: 1; }
+    """
+    BINDINGS = [("escape", "close", "Close")]
+
+    def __init__(self, sessions: list[dict]) -> None:
+        super().__init__()
+        self.sessions = sessions
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="history-card"):
+            yield Static(f"🕘  Chat history — {len(self.sessions)} saved "
+                         f"chat(s), all stored in SQL", id="history-title")
+            items = []
+            for s in self.sessions[:100]:
+                when = (s.get("updated_at") or "")[:16].replace("T", " ")
+                label = (f"#{s['id']}  ·  {(s['title'] or 'Untitled')[:44]}  "
+                         f"·  {s['msg_count']} msgs  ·  {when}")
+                item = ListItem(Label(label), name=str(s["id"]))
+                items.append(item)
+            if not items:
+                items = [ListItem(Label("(no chats yet — say something!)"),
+                                  name="0")]
+            yield ListView(*items, id="history-list")
+            yield Static("Enter/click = open chat · Esc = back · "
+                         "`/delete session <id>` to remove one",
+                         id="history-hint")
+
+    def on_mount(self) -> None:
+        self.query_one("#history-list", ListView).focus()
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        name = getattr(event.item, "name", "") or "0"
+        self.dismiss(int(name) if name.isdigit() else None)
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+
 class ConfirmCommandScreen(ModalScreen[bool]):
     """Confirmation gate for dangerous agent-suggested actions."""
 
@@ -553,10 +603,14 @@ about you across sessions — just talk to me like ChatGPT.
 | **F5 / F6 / F8** | 🎙 Record voice / 🔊 TTS on-off / 🛑 stop talking |
 | **Ctrl+N** | New chat (old chats: `/sessions`, `/resume <id>`) |
 | `/help` | All commands |
+| **Ctrl+Shift+V** | Paste into the input (terminal paste) |
+| `/history` or **Ctrl+O** | Open chat history (separate section — this screen stays clean) |
+| **F10** or `/screen` | 🖥 I look at your screen and answer |
 | `/tools` | Everything I can DO on this machine |
 | `/memory` | What I remember about you |
 | `/remind 10m stretch` | Real reminders that pop + beep |
 | `/note`, `/todo`, `/search` | Notes, to-dos, chat history search |
+| `ai-agent tray` | 📌 Taskbar icon — assistant always on your desktop |
 | `/doctor`, `/status` | Health check & session stats |
 """
 
@@ -575,6 +629,8 @@ class AITerminalApp(App):
         ("ctrl+p", "toggle_panel", "Input Panel"),
         ("ctrl+y", "copy_output", "📋 Copy"),
         ("ctrl+h", "show_help", "Help"),
+        ("ctrl+o", "show_history", "🕘 History"),
+        ("f10", "screen_look", "🖥 See screen"),
         ("f5", "record_voice", "🎙 Record"),
         ("f6", "toggle_tts", "🔊 TTS"),
         ("f7", "toggle_agent", "🤖 Agent"),
@@ -760,10 +816,7 @@ class AITerminalApp(App):
                 status.update(f"⚠️  Model load failed: {e}")
                 selector.set_options(FALLBACK_MODELS)
                 selector.value = FALLBACK_MODELS[0][1]
-        # restore most recent session if it exists
-        last = self.db.last_session_id()
-        if last is not None:
-            self._restore_session_view(last)
+        # main screen stays clean like ChatGPT — history lives in /history
         self._start_scheduler()
 
     def _start_scheduler(self) -> None:
@@ -997,12 +1050,25 @@ class AITerminalApp(App):
         except Exception as primary_err:  # noqa: BLE001
             rescued = await self._rescue_with_free_providers(messages)
             if rescued is None:
-                err = f"### 💬 You:\n{display_prompt}\n\n" \
-                      f"❌ **Error:**\n```\n{primary_err}\n```"
+                pinfo = provider_info(self.provider)
+                other = [provider_info(p)["label"] for p in PROVIDER_ORDER
+                         if p != self.provider]
+                err = (f"### 💬 You:\n{display_prompt}\n\n"
+                       f"⚠️ **{pinfo['label']} couldn't answer right now.**\n\n"
+                       f"```\n{primary_err}\n```\n"
+                       f"I already auto-tried your other free models.\n\n"
+                       f"**Your options:**\n"
+                       f"- wait a minute (free pools recover fast) and "
+                       f"resend\n"
+                       f"- add a second FREE provider for automatic backup:\n"
+                       f"  · `/provider gemini` — key: "
+                       f"aistudio.google.com/apikey\n"
+                       f"  · `/provider groq` — key: console.groq.com/keys\n"
+                       f"- or pick a quieter model in the dropdown")
                 self._update_last_turn(err)
                 self.db.add_message(self.session_id, "assistant",
                                     str(primary_err))
-                self._set_status("❌ Error.")
+                self._set_status("⚠️ All models busy — see options above.")
                 return
             reply_text, rescue_note = rescued
 
@@ -1216,7 +1282,10 @@ class AITerminalApp(App):
             "/tools": lambda: self._cmd_tools(),
             "/new": lambda: self.action_new_chat(),
             "/clear": lambda: self.action_clear(),
-            "/sessions": lambda: self._cmd_sessions(),
+            "/sessions": lambda: self.action_show_history(),
+            "/history": lambda: self.action_show_history(),
+            "/screen": lambda: self._cmd_screen(" ".join(
+                text.split(maxsplit=1)[1:])),
             "/resume": lambda: self._cmd_resume(rest),
             "/search": lambda: self._cmd_search(rest),
             "/memory": lambda: self._cmd_memory(),
@@ -1315,19 +1384,16 @@ class AITerminalApp(App):
         self._render_transcript()
         self._set_status("🧹 Screen cleared (SQL history kept).")
 
-    def _cmd_sessions(self) -> None:
-        sessions = self.db.list_sessions(20)
-        if not sessions:
-            self._append_turn("No chats saved yet.")
-            return
-        rows = "\n".join(
-            f"| #{s['id']} | {s['title'][:40]} | {s['msg_count']} | "
-            f"{(s['updated_at'] or '')[:16].replace('T', ' ')} |"
-            for s in sessions)
-        self._append_turn(
-            "### 🗂️ Your saved chats\n\n| ID | Title | Msgs | Last active |\n"
-            "|---|---|---|---|\n" + rows +
-            "\n\nOpen one with `/resume <id>`.")
+    def action_show_history(self) -> None:
+        """Open the history section (also: /history, /sessions, Ctrl+O)."""
+        sessions = self.db.list_sessions(100)
+        self.push_screen(HistoryScreen(sessions),
+                         callback=self._resume_from_history)
+
+    def _resume_from_history(self, sid) -> None:
+        if sid and isinstance(sid, int) and sid > 0:
+            if not self._restore_session_view(sid):
+                self._append_turn(f"❌ No session #{sid}.")
 
     def _cmd_resume(self, id_text: str) -> None:
         try:
@@ -2139,6 +2205,39 @@ class AITerminalApp(App):
     def action_show_help(self) -> None:
         self._cmd_help()
 
+    def action_screen_look(self) -> None:
+        self._cmd_screen("")
+
+    @work(exclusive=True, group="screen")
+    async def _cmd_screen(self, question: str) -> None:
+        """🖥 See my screen: capture → auto vision model → answer."""
+        question = (question or "").strip() or \
+            "What's on my screen? Give a useful, concrete summary."
+        self._set_status("📸 Capturing your screen…")
+        try:
+            from .screen import capture_screenshot
+            path = await asyncio.to_thread(capture_screenshot)
+        except Exception as e:  # noqa: BLE001
+            self._append_turn(
+                f"### 🖥️ Screen look\n\n❌ {e}")
+            return
+        selector = self.query_one("#model-selector", Select)
+        selected = str(selector.value)
+        if not selected or selected == Select.BLANK:
+            self._set_status("⚠️  Select a model first!")
+            return
+        vision_selected = self._maybe_switch_to_vision(selected, [path])
+        if vision_selected != selected:
+            selector.value = vision_selected
+            self._append_turn(
+                f"*🖼️ switched to vision model "
+                f"`{vision_selected.split('/')[-1]}` for this screenshot*\n")
+        display = f"🖥️ *(looking at your screen)* {question}"
+        if self.llm is None:
+            self.push_screen(ApiKeyScreen())
+            return
+        self._chat_worker(question, display, vision_selected, [path])
+
 
 def _md_to_speech(text: str) -> str:
     text = re.sub(r"```.*?```", " (code block) ", text, flags=re.DOTALL)
@@ -2153,6 +2252,9 @@ def _clip_md(text: str, limit: int) -> str:
 
 
 def main():
+    if len(sys.argv) > 1:
+        from .cli import run_cli
+        raise SystemExit(run_cli(sys.argv[1:]))
     app = AITerminalApp()
     app.run()
 

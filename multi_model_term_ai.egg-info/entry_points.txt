@@ -1,0 +1,4 @@
+[console_scripts]
+ai-agent = ai_terminal.__main__:main
+term-ai = ai_terminal.__main__:main
+term-ai-tray = ai_terminal.tray:main

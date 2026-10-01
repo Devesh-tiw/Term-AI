@@ -13,7 +13,7 @@ notes, to-dos, web search, voice in & out — all in one installable CLI.**
 ![Textual](https://img.shields.io/badge/UI-Textual-7B42BC)
 ![SQLite](https://img.shields.io/badge/Memory-SQLite-003B57?logo=sqlite&logoColor=white)
 ![OpenRouter](https://img.shields.io/badge/Models-OpenRouter-6467F2)
-![Tests](https://img.shields.io/badge/Tests-39%20passing-2EA043)
+![Tests](https://img.shields.io/badge/Tests-45%20passing-2EA043)
 
 [Demo](#demo) · [What's new in v3](#whats-new-in-v3) · [Features](#features) · [Install](#installation) · [Agent mode](#-agent-mode) · [Commands](#-every-command) · [Architecture](#architecture)
 
@@ -130,6 +130,46 @@ Repeating reminders supported.
 - Context **auto-compaction**: old turns are summarised so the conversation
   never overflows the model's window.
 
+### 🖥️ I can SEE your screen
+```bash
+/screen                    # I look at your screen and summarise it
+/screen what error is showing?
+F10                        # same thing, one keypress
+ai-agent look "read this error"   # straight from your shell
+```
+Captures a screenshot (gnome-screenshot/spectacle/grim/scrot on Linux,
+native APIs on Windows/macOS), **auto-switches to a vision model**, answers,
+and the screenshot is saved in `~/.term-ai/exports/`.
+
+### 📌 Lives on your taskbar
+```bash
+term-ai-tray        # or: ai-agent tray   (pip install ".[tray]")
+```
+A 🤖 icon sits in your system tray / menu bar — always on:
+- **Open Term-AI** → the assistant in a new terminal window
+- **Quick Ask…** → popup question → answer arrives as a desktop
+  notification, already copied to your clipboard
+- **Look at my screen…** → screenshot + vision answer, same flow
+
+### 💬 Quick answers without opening the app
+```bash
+ai-agent ask "how do I invert a dict in python?"
+```
+Prints the answer **and copies it to your clipboard** — perfect with the
+tray icon, no copy-paste struggles.
+
+### 🕘 History in its own section
+The main screen stays **clean like ChatGPT** — nothing auto-loads. Press
+**Ctrl+O** (or `/history`) to open the chat-history section: browse every
+saved chat, click to resume, Esc to come back.
+
+### 🧠 Smarter model handling
+- **401 = your key** (asks for the key) · **402/403 = that model needs
+  credits or a higher tier → silently switches to another free model**
+  (no more being kicked to the key screen when you pick a picky model!)
+- 429 (busy) → auto-failover across free models, waits and retries if all
+  are busy, and auto-rescues via another FREE provider you have a key for.
+
 ### 🆓 Three FREE providers — never get blocked
 
 | Provider | Free key from | Free limits | Models |
@@ -197,6 +237,9 @@ pip install multi-model-term-ai
 # with voice (STT + TTS)
 pip install "multi-model-term-ai[voice]"
 
+# with the taskbar tray icon (screen-seeing uses Pillow too)
+pip install "multi-model-term-ai[tray]"
+
 # run
 ai-agent
 ```
@@ -239,14 +282,16 @@ it asks about anything risky — it listens.
 | `/remind <when> <what>` · `/reminders` | Reminders |
 | `/note <title> :: <text>` · `/notes [q]` | Notes |
 | `/delete history` · `/delete session <id>` · `/delete all` | Delete SQL history (confirmed) |
+| `/history` / **Ctrl+O** | Open the chat-history section |
+| `/screen` / **F10** | I look at your screen and answer |
 | `/todo <task>` · `/todos` · `/done <id>` | To-dos |
 | `/tools` | The full tool registry |
 | `/shell <cmd>` · `/read <p>` · `/write <p> <t>` · `/fetch <url>` | Direct tools |
 | `/model <id>` · `/models` · `/provider` · `/key` | Model & provider control |
 | `/name <name>` · `/config` · `/status` · `/doctor` | Assistant settings & health |
 
-**Keys:** `F5` record · `F6` TTS · `F7` agent · `F8` stop TTS · `F9` stop agent
-· `Ctrl+N` new chat · `Ctrl+P` input panel · `Ctrl+Y` copy · `Ctrl+L` clear view · `Ctrl+H` help
+**Keys:** `F5` record · `F6` TTS · `F7` agent · `F8` stop TTS · `F9` stop agent · `F10` see screen
+· `Ctrl+N` new chat · `Ctrl+O` history · `Ctrl+P` input panel · `Ctrl+Y` copy · `Ctrl+L` clear view · `Ctrl+H` help
 
 ---
 
@@ -270,12 +315,15 @@ ai_terminal/
 ├── open_router.py  # live free-model discovery (catalog + 6h cache)
 ├── persona.py      # system prompts: chat persona, agent protocol,
 │                   #   memory extraction, compaction, titling
-└── providers.py    # the 3 FREE providers (OpenRouter/Gemini/Groq):
-                    #   base URLs, key env-vars, model lists
+├── providers.py    # the 3 FREE providers (OpenRouter/Gemini/Groq):
+│                   #   base URLs, key env-vars, model lists
+├── screen.py       # screenshot capture (Linux/Windows/macOS)
+├── cli.py          # ai-agent ask / ai-agent look (headless)
+└── tray.py         # taskbar icon: Quick Ask + screen look
 tests/
 ├── conftest.py             # singleton reset between tests
-├── test_core.py            # 35 unit tests
-└── test_app_integration.py # 4 full-app tests (headless TUI)
+├── test_core.py            # 40 unit tests
+└── test_app_integration.py # 5 full-app tests (headless TUI)
 ```
 
 v3 replaced the LangChain binding with a lean native OpenRouter client —
@@ -303,7 +351,7 @@ pip install -e ".[dev]"
 pytest tests/ -v
 ```
 
-39 tests: DB CRUD, search & deletion, memory scoring/dedup/triggers, reminder
+45 tests: DB CRUD, search & deletion, memory scoring/dedup/triggers, reminder
 parsing, dangerous-command detection, agent protocol parsing, agent model
 failover (429 → switch → sticky), LLM streaming failover, key sanitizing
 (the pasted-quotes bug), provider registry, vision auto-switch, scheduler,
