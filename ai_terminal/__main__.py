@@ -548,6 +548,65 @@ class ConfirmCommandScreen(ModalScreen[bool]):
 
 FALLBACK_MODELS = [("OpenRouter Auto-Free Router", "openrouter/free")]
 
+
+# --------------------------------------------------------------------------- #
+#  J.A.R.V.I.S-style arc reactor — the UI reacts to what Term-AI is doing
+# --------------------------------------------------------------------------- #
+_REACTOR_RING = {
+    "idle":       ["◇", "◆"],
+    "thinking":   ["◐", "◓", "◑", "◒"],
+    "responding": ["◉", "◎"],
+    "speaking":   ["◍", "◉"],
+}
+_REACTOR_CAPTION = {
+    "idle":       "S T A N D B Y",
+    "thinking":   "P R O C E S S I N G",
+    "responding": "R E S P O N D I N G",
+    "speaking":   "S P E A K I N G",
+}
+
+
+class ReactorWidget(Static):
+    """Amber arc-reactor HUD: idles with a slow pulse, spins while thinking,
+    beats while responding, oscillates while speaking."""
+
+    def __init__(self, **kwargs):
+        super().__init__("", **kwargs)
+        self._state = "idle"
+        self._tick_n = 0
+
+    def on_mount(self) -> None:
+        self.set_interval(0.16, self._tick)
+        self._render_frame()
+
+    def set_state(self, state: str) -> None:
+        if state in _REACTOR_RING and state != self._state:
+            self._state = state
+            self._tick_n = 0
+            self._render_frame()
+
+    def _tick(self) -> None:
+        self._tick_n += 1
+        self._render_frame()
+
+    def _render_frame(self) -> None:
+        from rich.text import Text
+        symbols = _REACTOR_RING.get(self._state, ["◇"])
+        art = symbols[self._tick_n % len(symbols)]
+        caption = _REACTOR_CAPTION.get(self._state, "STANDBY")
+        # heartbeat: brightest on even ticks
+        hot = "bold #ffb347" if self._tick_n % 2 == 0 else "#c67c13"
+        dim = "#8a5a10"
+        edge = "bold #ff9f1c" if self._state != "idle" else "#a86e12"
+        t = Text()
+        t.append("╭" + "─" * 34 + "╮\n", style=edge)
+        mid = f"│    {art}  ●  T E R M – A I  ●  {art}    │"
+        t.append(mid + "\n", style=hot)
+        t.append("╰" + "─" * 12 + f" {caption} " + "─" * 4 + "╯",
+                 style=dim)
+        self.update(t)
+
+
 _PLACEHOLDER_KEYS = {"", "your_api_key_here", "sk-or-...", "changeme",
                      "xxx", "test", "none", "null"}
 
@@ -639,15 +698,16 @@ class AITerminalApp(App):
     ]
 
     CSS = """
-    Screen { background: $surface; layout: vertical; }
-    #output-container { height: 1fr; border: solid $accent; padding: 1 2;
-                        margin: 1 1 0 1; }
-    #voice-bar { height: 1; margin: 0 1; padding: 0 1; color: $text-muted; }
+    Screen { background: #0b0b10; layout: vertical; }
+    #reactor { height: 4; content-align: center middle; }
+    #output-container { height: 1fr; border: solid #ff9f1c; padding: 1 2;
+                        margin: 1 1 0 1; background: #101018; }
+    #voice-bar { height: 1; margin: 0 1; padding: 0 1; color: #c67c13; }
     .recording { color: $error; text-style: bold; }
     .tts-on { color: $success; }
     #input-panel { height: auto; max-height: 14; margin: 0 1;
-                   border: dashed $primary; padding: 0 1; }
-    #panel-header { color: $accent; text-style: bold; padding: 0 1; }
+                   border: dashed #b96f0e; padding: 0 1; }
+    #panel-header { color: #ffb347; text-style: bold; padding: 0 1; }
     #panel-type-row { height: 3; margin-bottom: 0; }
     #panel-type-label { width: auto; padding: 1 1 0 0; color: $text-muted; }
     #content-type-selector { width: 40%; }
@@ -658,8 +718,7 @@ class AITerminalApp(App):
     #model-selector { width: 45%; }
     #agent-toggle-label { width: auto; padding: 1 1 0 1; color: $text-muted; }
     #agent-toggle { margin-top: 1; }
-    #status-label { color: $text-muted; padding: 1 0 0 2; width: 1fr; }
-    #prompt-input { border: tall $primary; }
+
     #attachment-row { height: 3; margin: 0 0 1 0; }
     #add-attachment-btn { width: auto; }
     #attachment-status { width: 1fr; padding: 1 0 0 1; color: $text-muted; }
@@ -733,6 +792,7 @@ class AITerminalApp(App):
     # =======================================================================
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
+        yield ReactorWidget(id="reactor")
         yield VerticalScroll(Markdown(WELCOME, id="ai-response"),
                              id="output-container")
         yield Static("", id="voice-bar")
@@ -846,6 +906,12 @@ class AITerminalApp(App):
         else:
             self.visible_transcript = [block]
         self._render_transcript()
+
+    def _reactor(self, state: str) -> None:
+        try:
+            self.query_one("#reactor", ReactorWidget).set_state(state)
+        except Exception:  # noqa: BLE001 — UI not ready yet
+            pass
 
     def _set_status(self, text: str) -> None:
         try:
@@ -970,6 +1036,7 @@ class AITerminalApp(App):
     async def _chat_worker(self, full_prompt: str, display_prompt: str,
                            model_id: str, image_paths: list) -> None:
         name = self.cfg.assistant_name
+        self._reactor("thinking")
         self._set_status(f"⏳ {model_id.split('/')[-1]} thinking…")
         self._append_turn(f"### 💬 You:\n{display_prompt}\n\n"
                           f"### 🤖 {name}:\n…")
@@ -1016,6 +1083,8 @@ class AITerminalApp(App):
                 temperature=float(self.cfg.temperature),
                 max_tokens=self.cfg.max_reply_tokens,
             ):
+                if reply_text:
+                    self._reactor("responding")
                 reply_text += piece
                 now = time.monotonic()
                 if now - last_render > 0.12:      # live token streaming
@@ -1046,6 +1115,7 @@ class AITerminalApp(App):
                 f"4. Or switch FREE instantly: `/provider gemini` · "
                 f"`/provider groq`")
             self.push_screen(ApiKeyScreen())
+            self._reactor("idle")
             return
         except Exception as primary_err:  # noqa: BLE001
             rescued = await self._rescue_with_free_providers(messages)
@@ -1069,6 +1139,7 @@ class AITerminalApp(App):
                 self.db.add_message(self.session_id, "assistant",
                                     str(primary_err))
                 self._set_status("⚠️ All models busy — see options above.")
+                self._reactor("idle")
                 return
             reply_text, rescue_note = rescued
 
@@ -1085,6 +1156,7 @@ class AITerminalApp(App):
         self.sub_title = f"session #{self.session_id} · " \
                          f"{self.db.count_messages(self.session_id)} msgs"
         self._set_status("✅ Done — saved to SQL.")
+        self._reactor("idle")
 
         # 5) background brains: title, memory, compaction, voice -------------
         if self.db.get_session(self.session_id)["title"] == "New chat" and \
@@ -1180,6 +1252,7 @@ class AITerminalApp(App):
                 title=title_from_message(display_prompt))
         self.db.add_message(self.session_id, "user",
                             f"[AGENT] {display_prompt}")
+        self._reactor("thinking")
         self._append_turn(f"### 💬 You:\n{display_prompt}\n\n"
                           f"### 🤖 {name} — autonomous run:\n")
         prefix = self.visible_transcript[-1]
@@ -1209,6 +1282,7 @@ class AITerminalApp(App):
                     parts.append(f"\n⚙️  `{ev['name']}({args_s})`")
                 elif etype == "result":
                     mark = "✅" if ev["ok"] else "⚠️"
+                    self._reactor("thinking")
                     parts.append(
                         f"\n{mark} {_clip_md(ev['preview'], 400)}")
                 elif etype == "note":
@@ -2158,11 +2232,13 @@ class AITerminalApp(App):
     @work(exclusive=False, group="speak")
     async def speak_response(self, text: str) -> None:
         self.is_speaking = True
+        self._reactor("speaking")
         self._update_voice_bar()
         try:
             await self.voice.speak(text)
         finally:
             self.is_speaking = False
+            self._reactor("idle")
             self._update_voice_bar()
             if (self.tts_on and self.cfg.tts_auto_listen and AUDIO_AVAILABLE
                     and not self.is_recording and WHISPER_AVAILABLE):
@@ -2232,6 +2308,7 @@ class AITerminalApp(App):
             self._append_turn(
                 f"*🖼️ switched to vision model "
                 f"`{vision_selected.split('/')[-1]}` for this screenshot*\n")
+        self._reactor("thinking")
         display = f"🖥️ *(looking at your screen)* {question}"
         if self.llm is None:
             self.push_screen(ApiKeyScreen())

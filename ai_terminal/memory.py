@@ -63,26 +63,41 @@ class MemoryManager:
 
     # ------------------------------------------------------------------ recall
     def recall_block(self, query: str) -> str:
-        """Score memories against the query + importance, return top-k."""
+        """Memories for the prompt. GLOBAL by design: core identity facts
+        (name, top preferences, projects — importance >= 0.85) are ALWAYS
+        included in every chat, in every session, even if irrelevant to the
+        query. On top of those, the most query-relevant memories are added.
+        This is why you never have to re-introduce yourself in a new chat.
+        """
         memories = self.db.list_memories(limit=300)
         if not memories:
             return ""
         q_tokens = set(re.findall(r"[a-z0-9]{3,}", query.lower()))
+
+        core, rest = [], []
+        for mem in memories:
+            (core if mem["importance"] >= 0.85
+             or mem["category"] == "identity" else rest).append(mem)
+
         scored: list[tuple[float, dict]] = []
-        for i, mem in enumerate(memories):
+        for i, mem in enumerate(rest):
             m_tokens = set(re.findall(r"[a-z0-9]{3,}", mem["content"].lower()))
             overlap = len(q_tokens & m_tokens) / max(len(m_tokens), 1) \
                 if m_tokens else 0
-            recency = 1.0 / (1 + i * 0.02)  # list is already recency/importance sorted
+            recency = 1.0 / (1 + i * 0.02)
             score = (overlap * 3.0) + mem["importance"] * 0.8 + recency * 0.4 \
                 + min(mem["recall_count"], 5) * 0.05
             scored.append((score, mem))
         scored.sort(key=lambda pair: pair[0], reverse=True)
-        top = scored[: self.cfg.memory_recall_top_k]
-        for _, mem in top:
+
+        top_core = core[:8]
+        top_rest = scored[: max(0, self.cfg.memory_recall_top_k
+                                - len(top_core))]
+        top = top_core + [mem for _s, mem in top_rest]
+        for mem in top:
             if mem["importance"] >= 0.8:
                 self.db.touch_memory(mem["id"])
-        lines = [f"- ({m['category']}) {m['content']}" for _, m in top]
+        lines = [f"- ({m['category']}) {m['content']}" for m in top]
         return "\n".join(lines)
 
     # ----------------------------------------------------------------- triggers

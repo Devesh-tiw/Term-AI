@@ -12,6 +12,7 @@ import asyncio
 import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -34,6 +35,213 @@ except ImportError:  # pragma: no cover
 ConfirmCB = Callable[[str, str], Awaitable[bool]]
 
 MAX_TOOL_OUTPUT = 6_000  # chars fed back to the model per tool result
+
+
+# --------------------------------------------------------------------------- #
+#  Web-scraping engine — readability-style extraction, HTML → Markdown
+# --------------------------------------------------------------------------- #
+_JUNK_TAGS = [
+    "script", "style", "noscript", "iframe", "svg", "form", "button",
+    "select", "textarea", "ins", "nav", "footer", "aside", "header",
+]
+_JUNK_SELECTORS = [
+    "[role=\"banner\"]", "[role=\"navigation\"]", "[role=\"complementary\"]",
+    "[aria-hidden=\"true\"]", ".advert", ".ads", ".advertisement",
+    ".social-share", ".related", ".sidebar", "#comments", ".cookie",
+    ".newsletter", ".popup", ".modal",
+]
+
+
+def _absolute_url(href: str, base_url: str) -> str:
+    if not href:
+        return ""
+    try:
+        from urllib.parse import urljoin
+        return urljoin(base_url or "", href.strip())
+    except Exception:  # noqa: BLE001
+        return href
+
+
+def _md_escape_cell(text: str) -> str:
+    return " ".join((text or "").split()).replace("|", "\\|")
+
+
+def _convert_element(el, base_url: str, out: list, depth: int = 0) -> None:
+    """Recursive DOM → Markdown converter for the main content."""
+    if depth > 25 or el is None:
+        return
+    name = getattr(el, "name", None)
+    if name is None:                                   # NavigableString
+        text = str(el).strip()
+        if text:
+            out.append(text)
+        return
+    if name in ("script", "style"):
+        return
+
+    if name in ("h1", "h2", "h3", "h4", "h5", "h6"):
+        level = int(name[1])
+        text = " ".join(el.get_text().split())
+        if text:
+            out.append("#" * level + " " + text)
+    elif name == "p":
+        text = _inline_md(el, base_url).strip()
+        if text:
+            out.append(text)
+    elif name in ("ul", "ol"):
+        for i, li in enumerate(el.find_all("li", recursive=False), 1):
+            bullet = "-" if name == "ul" else f"{i}."
+            text = _inline_md(li, base_url).strip()
+            if text:
+                out.append(f"{bullet} {text}")
+    elif name == "pre":
+        code = el.get_text()
+        if code.strip():
+            lang = ""
+            code_el = el.find("code")
+            if code_el and code_el.get("class"):
+                lang = (code_el["class"][0] or "").replace(
+                    "language-", "").replace("lang-", "")
+            out.append(f"```{lang}\n{code.rstrip()}\n```")
+    elif name == "blockquote":
+        inner = []
+        for child in el.children:
+            _convert_element(child, base_url, inner, depth + 1)
+        body = " ".join(inner).strip()
+        if body:
+            out.append("\n".join("> " + ln for ln in body.splitlines()))
+    elif name == "table":
+        rows = el.find_all("tr")
+        for r_i, tr in enumerate(rows[:40]):
+            cells = [_md_escape_cell(td.get_text()) for td in
+                     tr.find_all(["td", "th"])[:12]]
+            if cells:
+                out.append("| " + " | ".join(cells) + " |")
+            if r_i == 0 and len(rows) > 1:
+                out.append("|" + "---|" * len(cells))
+    elif name == "hr":
+        out.append("---")
+    elif name == "br":
+        pass
+    else:                                              # div, section, article…
+        for child in el.children:
+            _convert_element(child, base_url, out, depth + 1)
+
+
+def _inline_md(el, base_url: str) -> str:
+    """Inline content → markdown with links/bold/italic preserved."""
+    parts: list[str] = []
+    for node in el.descendants:
+        pass
+    # walk children preserving order
+    def walk(node):
+        for child in node.children:
+            cname = getattr(child, "name", None)
+            if cname is None:
+                text = str(child).strip()
+                if text:
+                    parts.append(" ".join(text.split()))
+            elif cname in ("strong", "b"):
+                t = " ".join(child.get_text().split())
+                if t:
+                    parts.append(f"**{t}**")
+            elif cname in ("em", "i"):
+                t = " ".join(child.get_text().split())
+                if t:
+                    parts.append(f"*{t}*")
+            elif cname == "code":
+                t = " ".join(child.get_text().split())
+                if t:
+                    parts.append(f"`{t}`")
+            elif cname == "a":
+                t = " ".join(child.get_text().split()) or "link"
+                href = _absolute_url(child.get("href", ""), base_url)
+                if href.startswith("http"):
+                    parts.append(f"[{t}]({href})")
+                else:
+                    parts.append(t)
+            elif cname == "br":
+                parts.append(" ")
+            elif cname in ("script", "style"):
+                continue
+            elif cname in ("ul", "ol"):
+                for li in child.find_all("li", recursive=False):
+                    t = " ".join(li.get_text().split())
+                    if t:
+                        parts.append(f"- {t}")
+            else:
+                walk(child)
+    walk(el)
+    return " ".join(parts)
+
+
+def _pick_main_content(soup):
+    """Readability heuristic: <article>/<main> first, else the container
+    with the most paragraph text."""
+    for sel in ("article", "main", "[role=\"main\"]", "#content",
+                ".post-content", ".article-body", ".entry-content"):
+        node = soup.select_one(sel)
+        if node and len(node.get_text().split()) > 120:
+            return node
+    best, best_score = None, 0
+    for candidate in soup.find_all(["div", "section", "body"]):
+        score = sum(len(p.get_text().split())
+                    for p in candidate.find_all("p"))
+        if score > best_score:
+            best, best_score = candidate, score
+    return best if best is not None else soup.body or soup
+
+
+def html_to_markdown(html: str, base_url: str = "") -> dict:
+    """Full page → {title, byline, published, markdown, links}."""
+    soup = BeautifulSoup(html, "html.parser")
+    for tag in soup(_JUNK_TAGS):
+        tag.decompose()
+    for sel in _JUNK_SELECTORS:
+        for tag in soup.select(sel):
+            tag.decompose()
+
+    title = ""
+    if soup.title and soup.title.get_text(strip=True):
+        title = soup.title.get_text(strip=True)
+    og = soup.find("meta", attrs={"property": "og:title"})
+    if not title and og:
+        title = og.get("content", "")
+
+    byline = ""
+    for sel in ("[rel=\"author\"]", ".author", ".byline",
+                "meta[name=\"author\"]"):
+        node = soup.select_one(sel)
+        if node:
+            byline = node.get("content") if node.name == "meta" else \
+                node.get_text(strip=True)
+            if byline:
+                break
+    published = ""
+    for sel in ("meta[property=\"article:published_time\"]",
+                "meta[name=\"date\"]", "time[datetime]"):
+        node = soup.select_one(sel)
+        if node:
+            published = node.get("content") or node.get("datetime") or ""
+            if published:
+                break
+
+    main = _pick_main_content(soup)
+    md_parts: list[str] = []
+    _convert_element(main, base_url, md_parts)
+    markdown = "\n\n".join(p for p in md_parts if p and p.strip())
+    markdown = re.sub(r"\n{3,}", "\n\n", markdown)
+
+    links: list[str] = []
+    seen: set[str] = set()
+    for a in soup.find_all("a", href=True):
+        url = _absolute_url(a["href"], base_url)
+        if url.startswith("http") and url not in seen:
+            seen.add(url)
+            links.append(url)
+    return {"title": title, "byline": byline.strip(), "published": published,
+            "markdown": markdown, "links": links}
+
 
 
 def _cap(text: str, limit: int = MAX_TOOL_OUTPUT) -> str:
@@ -453,40 +661,61 @@ class ToolBox:
     #  Handlers — Web
     # ======================================================================
     async def t_fetch_url(self, url: str) -> str:
+        """Readability-grade page reader: junk-free Markdown, metadata and
+        outbound links. The tool agents should use for any page."""
         url = (url or "").strip()
         if not url.startswith(("http://", "https://")):
             url = "https://" + url
-        async with httpx.AsyncClient(follow_redirects=True, timeout=20) as client:
-            resp = await client.get(url, headers={
-                "User-Agent": "Mozilla/5.0 (Term-AI assistant)"})
-            resp.raise_for_status()
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/124.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        last_err = None
+        async with httpx.AsyncClient(follow_redirects=True, timeout=25) as client:
+            for attempt in range(2):                     # patient retries
+                try:
+                    resp = await client.get(
+                        url, headers=headers if attempt == 0 else
+                        {"User-Agent": "Mozilla/5.0 (compatible; Googlebot/2.1)"})
+                    resp.raise_for_status()
+                    break
+                except Exception as e:  # noqa: BLE001
+                    last_err = e
+                    await asyncio.sleep(1.2)
+            else:
+                return f"❌ Couldn't fetch after retry: {last_err}"
         ctype = resp.headers.get("content-type", "")
-        if "html" not in ctype and "text" not in ctype and "json" not in ctype:
-            return f"⚠️ Non-text content ({ctype.split(';')[0]}), {len(resp.content):,} bytes."
-        soup = BeautifulSoup(resp.text, "html.parser")
-        title = soup.title.get_text(strip=True) if soup.title else url
-        for tag in soup(["script", "style", "nav", "footer", "aside",
-                         "noscript", "header", "form"]):
-            tag.decompose()
-        text = soup.get_text(separator="\n", strip=True)
-        text = "\n".join(ln for ln in text.splitlines() if ln.strip())
-        if len(text) > MAX_TOOL_OUTPUT:
-            text = text[:MAX_TOOL_OUTPUT] + "\n… [truncated]"
-        return f"Page: {title}\nURL: {url}\n\n{text}"
+        if "html" not in ctype and "text" not in ctype and "xml" not in ctype \
+                and "json" not in ctype:
+            return (f"⚠️ Non-HTML content ({ctype.split(';')[0]}), "
+                    f"{len(resp.content):,} bytes.")
+        if "json" in ctype:
+            return _cap(f"JSON from {url}:\n{resp.text}", MAX_TOOL_OUTPUT)
 
-    async def t_web_search(self, query: str, max_results: int = 5) -> str:
-        max_results = max(1, min(int(max_results or 5), 10))
-        query = (query or "").strip()
-        if not query:
-            return "❌ Empty query."
-        async with httpx.AsyncClient(follow_redirects=True, timeout=20) as client:
-            resp = await client.get(
-                "https://html.duckduckgo.com/html/",
-                params={"q": query},
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-            )
-            resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
+        parsed = html_to_markdown(resp.text, str(resp.url))
+        md = parsed["markdown"] or "(no readable content found)"
+        if len(md) > MAX_TOOL_OUTPUT:
+            md = md[:MAX_TOOL_OUTPUT] + "\n… [truncated]"
+        meta = [f"Title: {parsed['title'] or url}", f"URL: {resp.url}"]
+        if parsed["byline"]:
+            meta.append(f"By: {parsed['byline']}")
+        if parsed["published"]:
+            meta.append(f"Published: {parsed['published']}")
+        top_links = "\n".join(f"- {u}" for u in parsed["links"][:15])
+        return ("\n".join(meta) +
+                f"\n\n---\n\n{md}" +
+                (f"\n\n---\nOutbound links:\n{top_links}"
+                 if top_links else ""))
+
+    _SEARCH_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                 "AppleWebKit/537.36 (KHTML, like Gecko) "
+                                 "Chrome/124.0 Safari/537.36"}
+
+    @staticmethod
+    def _ddg_parse_html(soup: BeautifulSoup, max_results: int) -> list[str]:
         results = []
         for res in soup.select("div.result")[:max_results]:
             a = res.select_one("a.result__a")
@@ -501,8 +730,58 @@ class ToolBox:
                 f"{len(results) + 1}. **{a.get_text(strip=True)}**\n   {href}"
                 + (f"\n   {snippet.get_text(' ', strip=True)}"
                    if snippet else ""))
+        return results
+
+    @staticmethod
+    def _ddg_parse_lite(soup: BeautifulSoup, max_results: int) -> list[str]:
+        results = []
+        for a in soup.select("a.result-link")[:max_results]:
+            href = a.get("href", "")
+            parsed = urlparse(href)
+            if "uddg" in parse_qs(parsed.query):
+                href = unquote(parse_qs(parsed.query)["uddg"][0])
+            results.append(f"{len(results) + 1}. **{a.get_text(strip=True)}**"
+                           f"\n   {href}")
+        # lite layout: snippets live in the following tds
+        if results:
+            snips = [td.get_text(" ", strip=True)
+                     for td in soup.select("td.result-snippet")[:max_results]]
+            out = []
+            for i, r in enumerate(results):
+                out.append(r + (f"\n   {snips[i]}" if i < len(snips) else ""))
+            return out
+        return results
+
+    async def t_web_search(self, query: str, max_results: int = 5) -> str:
+        """Multi-engine-grade search: DDG HTML endpoint with retry, then the
+        lite endpoint as fallback. Never gives up on the first hiccup."""
+        max_results = max(1, min(int(max_results or 5), 10))
+        query = (query or "").strip()
+        if not query:
+            return "❌ Empty query."
+        attempts = [
+            ("https://html.duckduckgo.com/html/", self._ddg_parse_html),
+            ("https://html.duckduckgo.com/html/", self._ddg_parse_html),
+            ("https://lite.duckduckgo.com/lite/", self._ddg_parse_lite),
+        ]
+        results: list[str] = []
+        async with httpx.AsyncClient(follow_redirects=True, timeout=20) as client:
+            for endpoint, parser in attempts:
+                try:
+                    resp = await client.get(endpoint, params={"q": query},
+                                            headers=self._SEARCH_UA)
+                    resp.raise_for_status()
+                    results = parser(BeautifulSoup(resp.text, "html.parser"),
+                                     max_results)
+                except Exception:  # noqa: BLE001 — try next strategy
+                    await asyncio.sleep(1.0)
+                    continue
+                if results:
+                    break
         if not results:
-            return f"No results for “{query}”. Try different keywords."
+            return (f"No results for “{query}”. The search engine may be "
+                    f"rate-limiting — retry in a minute, or try different "
+                    f"keywords.")
         return f"Web results for “{query}”:\n\n" + "\n\n".join(results)
 
     # ======================================================================
