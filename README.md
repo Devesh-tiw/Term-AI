@@ -40,7 +40,13 @@ memories, notes, to-dos and reminders are all still there.
 
 <div align="center">
 
-https://github.com/user-attachments/assets/963743da-e99f-45b9-a973-7f7fde73c385
+
+
+https://github.com/user-attachments/assets/f99e9c16-9e69-4401-b432-8712e83a3ed9
+
+
+
+
 
 <img src="asset/Newupdated.png" alt="Term-AI terminal interface" width="850" />
 
