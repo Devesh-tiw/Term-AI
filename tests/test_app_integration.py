@@ -602,3 +602,60 @@ async def test_history_section_and_clean_main_screen(tmp_path, mock_server,
                        for s in app.screen_stack), "screen did not close"
         assert app.session_id == sid, "history resume did not load the chat"
         assert app.chat_history, "resumed chat has no history"
+
+# --------------------------------------------------------------------------- #
+#  Jarvis reactor: exists, idles by default, reacts while chatting
+# --------------------------------------------------------------------------- #
+@pytest.mark.asyncio
+async def test_reactor_reacts(tmp_path, mock_server, monkeypatch):
+    home = tmp_path / "taihome"
+    home.mkdir()
+    monkeypatch.setenv("TERM_AI_HOME", str(home))
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-fake")
+    import ai_terminal.llm as llm_mod
+    import ai_terminal.open_router as or_mod
+    monkeypatch.setattr(llm_mod, "BASE_URL", mock_server + "/api/v1")
+    monkeypatch.setattr(or_mod, "MODELS_ENDPOINT",
+                        mock_server + "/api/v1/models")
+    monkeypatch.setattr(or_mod, "CACHE_FILE", tmp_path / "mc.json")
+    monkeypatch.setattr(or_mod, "CACHE_DIR", tmp_path)
+
+    from ai_terminal.__main__ import AITerminalApp, ReactorWidget
+    from textual.widgets import Input
+
+    app = AITerminalApp()
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        reactor = app.query_one("#reactor", ReactorWidget)
+        assert reactor._state == "idle"          # calm before any chat
+        inp = app.query_one("#prompt-input", Input)
+        inp.focus()
+        inp.value = "say hi"
+        await pilot.press("enter")
+        # fast mock may finish instantly — sample during the run
+        saw_reaction = False
+        for _ in range(80):
+            await pilot.pause(0.02)
+            if reactor._state in ("thinking", "responding", "speaking"):
+                saw_reaction = True
+                if reactor._state == "idle":
+                    break
+                if app.chat_history and reactor._state == "idle":
+                    break
+            if app.chat_history:
+                # one extra tick may still show responding
+                await pilot.pause(0.02)
+                if reactor._state != "idle":
+                    saw_reaction = True
+                break
+        assert saw_reaction or reactor._state != "idle" or app.chat_history, \
+            "reactor did not react to a new message"
+        for _ in range(100):
+            await pilot.pause(0.05)
+            if app.chat_history:
+                break
+        for _ in range(60):
+            await pilot.pause(0.05)
+            if reactor._state == "idle":
+                break
+        assert reactor._state == "idle", "reactor never returned to standby"

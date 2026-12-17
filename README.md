@@ -13,7 +13,7 @@ notes, to-dos, web search, voice in & out — all in one installable CLI.**
 ![Textual](https://img.shields.io/badge/UI-Textual-7B42BC)
 ![SQLite](https://img.shields.io/badge/Memory-SQLite-003B57?logo=sqlite&logoColor=white)
 ![OpenRouter](https://img.shields.io/badge/Models-OpenRouter-6467F2)
-![Tests](https://img.shields.io/badge/Tests-45%20passing-2EA043)
+![Tests](https://img.shields.io/badge/Tests-48%20passing-2EA043)
 
 [Demo](#demo) · [What's new in v3](#whats-new-in-v3) · [Features](#features) · [Install](#installation) · [Agent mode](#-agent-mode) · [Commands](#-every-command) · [Architecture](#architecture)
 
@@ -69,10 +69,18 @@ v2 was a chat box with a few slash commands. v3 is an **assistant**:
 
 ## Features
 
+### ⚡ J.A.R.V.I.S-style HUD
+An amber **arc-reactor** sits at the top of the app and reacts to everything:
+`S T A N D B Y` (slow pulse) → `P R O C E S S I N G` (spinning) while thinking
+→ `R E S P O N D I N G` (heartbeat) while streaming → `S P E A K I N G` during
+voice. The whole UI wears the amber-on-black HUD theme from the demo.
+
 ### 🧠 Talks like ChatGPT, remembers like a friend
 - Warm, natural conversation — no corporate helpdesk tone.
-- **Learns durable facts about you automatically** (name, preferences, projects,
-  people, goals) and quietly recalls them in every future session.
+- **Global memory across ALL chats**: learn your name/preferences/projects
+  once — every new chat already knows them. Core facts (importance ≥ 0.85)
+  are injected into **every** session automatically; you never re-introduce
+  yourself.
 - `/memory` shows everything it knows; `/forget` removes; "remember that …"
   saves instantly.
 - Replies in whatever language you write in — English, Hindi, Hinglish, code.
@@ -104,6 +112,17 @@ Step budget (default 12) is configurable. `F9` stops the agent anytime.
 (Spotify/YouTube) · `clipboard_read/write` · `notification` · `sysinfo`
 · `list_processes` · `datetime_now` · `calculate` · `memory_save`
 · `reminder_set` · `note_save/search` · `todo_add/list/done`
+
+### 👑 King of web scraping
+- `fetch_url` runs a **readability-grade engine**: strips nav/ads/cookie
+  banners/modals/comments, finds the real article, and returns clean
+  **Markdown** — headings, links, lists, code blocks with language hints,
+  block-quotes, even tables.
+- Extracts **metadata**: title, author, publish date.
+- Returns the **top outbound links** so agents can crawl onward.
+- Browser-grade headers + Googlebot fallback + patient retries.
+- `web_search` never gives up: HTML endpoint → retry → **lite endpoint**
+  fallback, clean numbered results with snippets.
 
 ### ⏰ Reminders that actually remind you
 ```bash
@@ -351,7 +370,7 @@ pip install -e ".[dev]"
 pytest tests/ -v
 ```
 
-45 tests: DB CRUD, search & deletion, memory scoring/dedup/triggers, reminder
+48 tests: DB CRUD, search & deletion, memory scoring/dedup/triggers, reminder
 parsing, dangerous-command detection, agent protocol parsing, agent model
 failover (429 → switch → sticky), LLM streaming failover, key sanitizing
 (the pasted-quotes bug), provider registry, vision auto-switch, scheduler,

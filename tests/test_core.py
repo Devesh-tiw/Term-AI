@@ -615,6 +615,47 @@ def test_tray_import_guard():
     assert src_has_guard
 
 
+def test_global_memory_identity_always_recalled(tmp_home):
+    """Jarvis promise: never ask for the name again — in ANY new session."""
+    cfg, db, _ = tmp_home
+    db.add_memory("User's name is Devesh", "identity", 1.0)
+    db.add_memory("User is building Term-AI CLI", "project", 0.75)
+    mgr = MemoryManager(db, cfg)
+    # totally unrelated query in a BRAND NEW chat must still know the name
+    block = mgr.recall_block("what's the weather widget in qt?")
+    assert "Devesh" in block
+
+
+def test_html_to_markdown_engine():
+    from ai_terminal.tools import html_to_markdown
+    html = """
+    <html><head><title>Test Page</title>
+    <meta name="author" content="Jane Doe">
+    </head><body>
+    <nav>menu junk</nav>
+    <article>
+      <h1>Main Title</h1>
+      <p>Hello <b>world</b>, read <a href="/docs">the docs</a>.</p>
+      <ul><li>one</li><li>two</li></ul>
+      <pre><code class="language-python">print('hi')</code></pre>
+      <blockquote>wisdom</blockquote>
+    </article>
+    <footer>copyright junk</footer>
+    </body></html>"""
+    out = html_to_markdown(html, "https://example.com/post/1")
+    assert out["title"] == "Test Page"
+    assert out["byline"] == "Jane Doe"
+    md = out["markdown"]
+    assert "# Main Title" in md
+    assert "**world**" in md
+    assert "[the docs](https://example.com/docs)" in md
+    assert "- one" in md and "- two" in md
+    assert "```python" in md
+    assert "> wisdom" in md
+    assert "menu junk" not in md and "copyright junk" not in md
+    assert "https://example.com/docs" in out["links"]
+
+
 def test_extract_error_message():
     from ai_terminal.llm import extract_error_message
     assert extract_error_message(
