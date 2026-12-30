@@ -40,14 +40,15 @@ memories, notes, to-dos and reminders are all still there.
 
 <div align="center">
 
-https://github.com/user-attachments/assets/963743da-e99f-45b9-a973-7f7fde73c385
 
-<img src="asset/newupdated.png" alt="Term-AI terminal interface" width="850" />
 
-*v3 recording tips: record the arc-reactor switching STANDBY → PROCESSING →
-RESPONDING, an F7 agent run, F10 screen-look, and the /history section.
-On GNOME: Ctrl+Alt+Shift+R (WebM). Then drag the file into this README on
-GitHub and swap the URL above.*
+https://github.com/user-attachments/assets/f99e9c16-9e69-4401-b432-8712e83a3ed9
+
+
+
+
+
+<img src="asset/Newupdated.png" alt="Term-AI terminal interface" width="850" />
 
 </div>
 
@@ -368,35 +369,6 @@ OpenRouter.
 
 ---
 
-## Releasing a new version to PyPI
-
-A plain `git push` does **not** publish. The workflow
-`.github/workflows/publish.yaml` triggers on a GitHub **Release**:
-
-```bash
-# 1. commit & push your code
-git add -A && git commit -m "Term-AI v3.0" && git push
-
-# 2. tag the release
-git tag v3.0.0
-git push origin v3.0.0
-
-# 3. create the Release
-#    → GitHub repo → Releases → Draft a new release
-#    → choose tag v3.0.0 → title "Term-AI v3.0" → Publish
-```
-
-The Release triggers the workflow: build → publish via **Trusted
-Publishing** (no API token needed — already configured when v2.1.0 was
-published). Check the Actions tab; when green, `pip install
-multi-model-term-ai` gets the new version. One-time checks if publishing
-fails: GitHub → Settings → Environments → `pypi` exists; PyPI → project
-settings → trusted publisher = this repo + workflow.
-
-⚠️ PyPI never allows re-uploading the same version number — bump
-`version` in `pyproject.toml` (and `ai_terminal/__init__.py`) before the
-next release.
-
 ## Testing
 
 ```bash
@@ -424,20 +396,11 @@ against a mock provider server.
 
 ---
 
-## Support & Community
-
-If Term-AI makes your terminal smarter:
-
-- ⭐ **Star the repo** — it helps others discover it
-- 🐛 **Report bugs / ideas** — Issues & Discussions are open
-- 💻 **Contribute** — see [CONTRIBUTING.md](CONTRIBUTING.md) (good first issues available!)
-- 💛 **Sponsor** — hit the **Sponsor** button (FUNDING.yml)
-
-By the [Code of Conduct](CODE_OF_CONDUCT.md) — be kind, build cool things.
-
 ## Author
 
 **Devesh Tiwari** — [GitHub](https://github.com/Devesh-tiw)
+
+If Term-AI makes your terminal smarter, ⭐ the repo!
 
 ## License
 
