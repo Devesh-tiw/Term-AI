@@ -40,7 +40,6 @@ memories, notes, to-dos and reminders are all still there.
 
 <div align="center">
 
-<!-- v2.1 demo (replace with the new v3 recording!) -->
 https://github.com/user-attachments/assets/963743da-e99f-45b9-a973-7f7fde73c385
 
 <img src="asset/newupdated.png" alt="Term-AI terminal interface" width="850" />
